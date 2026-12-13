@@ -550,7 +550,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const urls = ['/presets/re7-pro/rig.json', '/presets/re7-girl/rig.json'];
+        const urls = ['/presets/paladin-knight/rig.json', '/presets/re7-pro/rig.json', '/presets/re7-girl/rig.json'];
         const loadedList: AvatarModel[] = [];
         for (const url of urls) {
           try {

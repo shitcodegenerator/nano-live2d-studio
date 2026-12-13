@@ -1,0 +1,1078 @@
+{
+  "id": "preset-paladin-knight",
+  "name": "紫髮聖騎士（ChatGPT 實戰拆件）",
+  "version": "1.0.0-chatgpt-live2d",
+  "sourceImageUrl": "/presets/paladin-knight/source.png",
+  "width": 864,
+  "height": 1152,
+  "createdWith": "preset",
+  "createdAt": 1796902800000,
+  "modelNote": "基於參考圖透過 ChatGPT 生成標準立繪與遮擋補全層，自動精拆 36 層獨立 RGBA 部件（完整後長髮 / 雙臂獨立擺動 / 獨立上下睫毛 / 互斥口型）",
+  "landmarks": {
+    "headPivot": {
+      "x": 0.5034722222222222,
+      "y": 0.2899305555555556
+    },
+    "neckPivot": {
+      "x": 0.5034722222222222,
+      "y": 0.3194444444444444
+    },
+    "headCenter": {
+      "x": 0.5034722222222222,
+      "y": 0.1892361111111111
+    },
+    "faceRadius": {
+      "rx": 0.10648148148148148,
+      "ry": 0.10069444444444445
+    },
+    "eyeR": {
+      "x": 0.4444444444444444,
+      "y": 0.19270833333333334,
+      "w": 0.0763888888888889,
+      "h": 0.0234375
+    },
+    "eyeL": {
+      "x": 0.5636574074074074,
+      "y": 0.19270833333333334,
+      "w": 0.0763888888888889,
+      "h": 0.0234375
+    },
+    "nose": {
+      "x": 0.5034722222222222,
+      "y": 0.2300347222222222
+    },
+    "mouth": {
+      "x": 0.5034722222222222,
+      "y": 0.2578125,
+      "w": 0.06018518518518518,
+      "h": 0.015625
+    },
+    "browR": {
+      "x": 0.4444444444444444,
+      "y": 0.1675347222222222,
+      "w": 0.07407407407407407
+    },
+    "browL": {
+      "x": 0.5636574074074074,
+      "y": 0.1675347222222222,
+      "w": 0.07407407407407407
+    },
+    "earR": {
+      "x": 0.3888888888888889,
+      "y": 0.2048611111111111
+    },
+    "earL": {
+      "x": 0.6180555555555556,
+      "y": 0.2048611111111111
+    },
+    "cheekR": {
+      "x": 0.4351851851851852,
+      "y": 0.22569444444444445
+    },
+    "cheekL": {
+      "x": 0.5717592592592593,
+      "y": 0.22569444444444445
+    },
+    "bustCenter": {
+      "x": 0.5034722222222222,
+      "y": 0.4730902777777778,
+      "w": 0.2777777777777778,
+      "h": 0.13020833333333334
+    },
+    "hairRootR": {
+      "x": 0.38425925925925924,
+      "y": 0.1371527777777778
+    },
+    "hairRootL": {
+      "x": 0.6226851851851852,
+      "y": 0.1371527777777778
+    },
+    "bangsRoot": {
+      "x": 0.5034722222222222,
+      "y": 0.07118055555555555
+    },
+    "hasLongBackHair": true
+  },
+  "parts": [
+    {
+      "id": "back_hair",
+      "name": "整体后长发（三段摆锤）",
+      "role": "back_hair",
+      "group": "hair",
+      "imageUrl": "/presets/paladin-knight/parts/back_hair.png",
+      "zIndex": 10,
+      "visible": true,
+      "opacity": 1,
+      "depth": -0.45,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.07118055555555555
+      },
+      "bounds": {
+        "x": 0,
+        "y": 24,
+        "w": 864,
+        "h": 1027
+      },
+      "meshCols": 14,
+      "meshRows": 16,
+      "physicsWeight": 0.88,
+      "followHead": 0.9,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "body",
+      "name": "身体与圣骑士铠甲（含颈塞）",
+      "role": "body",
+      "group": "body",
+      "imageUrl": "/presets/paladin-knight/parts/body.png",
+      "zIndex": 20,
+      "visible": true,
+      "opacity": 1,
+      "depth": -0.1,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.3194444444444444
+      },
+      "bounds": {
+        "x": 0,
+        "y": 300,
+        "w": 864,
+        "h": 852
+      },
+      "meshCols": 16,
+      "meshRows": 24,
+      "physicsWeight": 0.35,
+      "followHead": 0.08,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "arm_r",
+      "name": "右臂护手（画左·自然摆动）",
+      "role": "arm_r",
+      "group": "body",
+      "imageUrl": "/presets/paladin-knight/parts/arm_r.png",
+      "zIndex": 21,
+      "visible": true,
+      "opacity": 1,
+      "depth": -0.08,
+      "pivot": {
+        "x": 0.28703703703703703,
+        "y": 0.5078125
+      },
+      "bounds": {
+        "x": 70,
+        "y": 573,
+        "w": 236,
+        "h": 579
+      },
+      "meshCols": 8,
+      "meshRows": 14,
+      "physicsWeight": 0.45,
+      "followHead": 0.06,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "arm_l",
+      "name": "左臂护手（画右·自然摆动）",
+      "role": "arm_l",
+      "group": "body",
+      "imageUrl": "/presets/paladin-knight/parts/arm_l.png",
+      "zIndex": 21,
+      "visible": true,
+      "opacity": 1,
+      "depth": -0.08,
+      "pivot": {
+        "x": 0.7129629629629629,
+        "y": 0.5078125
+      },
+      "bounds": {
+        "x": 559,
+        "y": 572,
+        "w": 233,
+        "h": 580
+      },
+      "meshCols": 8,
+      "meshRows": 14,
+      "physicsWeight": 0.45,
+      "followHead": 0.06,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "neck_shadow",
+      "name": "下巴颈部动态阴影",
+      "role": "neck_shadow",
+      "group": "body",
+      "imageUrl": "/presets/paladin-knight/parts/neck_shadow.png",
+      "zIndex": 22,
+      "visible": true,
+      "opacity": 1,
+      "depth": -0.06,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.3194444444444444
+      },
+      "bounds": {
+        "x": 379,
+        "y": 314,
+        "w": 113,
+        "h": 71
+      },
+      "meshCols": 6,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 0.35,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "ear_r",
+      "name": "右耳（画左·反视差）",
+      "role": "ear_r",
+      "group": "head",
+      "imageUrl": "/presets/paladin-knight/parts/ear_r.png",
+      "zIndex": 28,
+      "visible": true,
+      "opacity": 1,
+      "depth": -0.32,
+      "pivot": {
+        "x": 0.3888888888888889,
+        "y": 0.2048611111111111
+      },
+      "bounds": {
+        "x": 315,
+        "y": 194,
+        "w": 46,
+        "h": 78
+      },
+      "meshCols": 4,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "ear_l",
+      "name": "左耳（画右·反视差）",
+      "role": "ear_l",
+      "group": "head",
+      "imageUrl": "/presets/paladin-knight/parts/ear_l.png",
+      "zIndex": 29,
+      "visible": true,
+      "opacity": 1,
+      "depth": -0.32,
+      "pivot": {
+        "x": 0.6180555555555556,
+        "y": 0.2048611111111111
+      },
+      "bounds": {
+        "x": 510,
+        "y": 194,
+        "w": 45,
+        "h": 79
+      },
+      "meshCols": 4,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "head_base",
+      "name": "无耳脸部底模（厚涂肤色）",
+      "role": "head_base",
+      "group": "head",
+      "imageUrl": "/presets/paladin-knight/parts/head_base.png",
+      "zIndex": 35,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.05,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2899305555555556
+      },
+      "bounds": {
+        "x": 322,
+        "y": 44,
+        "w": 225,
+        "h": 298
+      },
+      "meshCols": 16,
+      "meshRows": 16,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "nose",
+      "name": "鼻尖（高景深视差）",
+      "role": "nose",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/nose.png",
+      "zIndex": 38,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.88,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2300347222222222
+      },
+      "bounds": {
+        "x": 418,
+        "y": 246,
+        "w": 33,
+        "h": 37
+      },
+      "meshCols": 2,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_r_sclera",
+      "name": "右眼眼白（饱满蒙版基体）",
+      "role": "eye_r_sclera",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_sclera.png",
+      "zIndex": 42,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.72,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 359,
+        "y": 206,
+        "w": 56,
+        "h": 34
+      },
+      "meshCols": 8,
+      "meshRows": 6,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_l_sclera",
+      "name": "左眼眼白（饱满蒙版基体）",
+      "role": "eye_l_sclera",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_sclera.png",
+      "zIndex": 43,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.72,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 459,
+        "y": 206,
+        "w": 55,
+        "h": 34
+      },
+      "meshCols": 8,
+      "meshRows": 6,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_r_iris",
+      "name": "右眼金琥珀虹膜（蒙版裁剪）",
+      "role": "eye_r_iris",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_iris.png",
+      "zIndex": 44,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.74,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 360,
+        "y": 202,
+        "w": 50,
+        "h": 43
+      },
+      "meshCols": 6,
+      "meshRows": 6,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "eye_r_sclera"
+    },
+    {
+      "id": "eye_l_iris",
+      "name": "左眼金琥珀虹膜（蒙版裁剪）",
+      "role": "eye_l_iris",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_iris.png",
+      "zIndex": 45,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.74,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 462,
+        "y": 203,
+        "w": 51,
+        "h": 42
+      },
+      "meshCols": 6,
+      "meshRows": 6,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "eye_l_sclera"
+    },
+    {
+      "id": "eye_r_highlight_sub",
+      "name": "右眼次高光（果冻物理）",
+      "role": "eye_r_highlight_sub",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_highlight_sub.png",
+      "zIndex": 46,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.75,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 376,
+        "y": 203,
+        "w": 28,
+        "h": 25
+      },
+      "meshCols": 4,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "eye_r_sclera"
+    },
+    {
+      "id": "eye_l_highlight_sub",
+      "name": "左眼次高光（果冻物理）",
+      "role": "eye_l_highlight_sub",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_highlight_sub.png",
+      "zIndex": 47,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.75,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 476,
+        "y": 209,
+        "w": 16,
+        "h": 27
+      },
+      "meshCols": 4,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "eye_l_sclera"
+    },
+    {
+      "id": "eye_r_highlight_main",
+      "name": "右眼主高光（果冻物理）",
+      "role": "eye_r_highlight_main",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_highlight_main.png",
+      "zIndex": 48,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 364,
+        "y": 217,
+        "w": 21,
+        "h": 20
+      },
+      "meshCols": 4,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "eye_r_sclera"
+    },
+    {
+      "id": "eye_l_highlight_main",
+      "name": "左眼主高光（果冻物理）",
+      "role": "eye_l_highlight_main",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_highlight_main.png",
+      "zIndex": 49,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.19270833333333334
+      },
+      "bounds": {
+        "x": 486,
+        "y": 213,
+        "w": 23,
+        "h": 24
+      },
+      "meshCols": 4,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "eye_l_sclera"
+    },
+    {
+      "id": "eye_r_lashes_lower",
+      "name": "右眼下睫毛（静止基线）",
+      "role": "eye_r_lashes_lower",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_lashes_lower.png",
+      "zIndex": 50,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.73,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.203125
+      },
+      "bounds": {
+        "x": 351,
+        "y": 224,
+        "w": 67,
+        "h": 24
+      },
+      "meshCols": 6,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_l_lashes_lower",
+      "name": "左眼下睫毛（静止基线）",
+      "role": "eye_l_lashes_lower",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_lashes_lower.png",
+      "zIndex": 51,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.73,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.203125
+      },
+      "bounds": {
+        "x": 456,
+        "y": 224,
+        "w": 67,
+        "h": 24
+      },
+      "meshCols": 6,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_r_lashes_upper",
+      "name": "右眼上睫毛（弧形眨眼）",
+      "role": "eye_r_lashes_upper",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_lashes_upper.png",
+      "zIndex": 52,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.75,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.1875
+      },
+      "bounds": {
+        "x": 349,
+        "y": 197,
+        "w": 84,
+        "h": 37
+      },
+      "meshCols": 8,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_l_lashes_upper",
+      "name": "左眼上睫毛（弧形眨眼）",
+      "role": "eye_l_lashes_upper",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_lashes_upper.png",
+      "zIndex": 53,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.75,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.1875
+      },
+      "bounds": {
+        "x": 449,
+        "y": 197,
+        "w": 76,
+        "h": 35
+      },
+      "meshCols": 8,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_r_crease",
+      "name": "右眼双眼皮褶皱",
+      "role": "eye_r_crease",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_crease.png",
+      "zIndex": 54,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.74,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.18055555555555555
+      },
+      "bounds": {
+        "x": 355,
+        "y": 198,
+        "w": 78,
+        "h": 20
+      },
+      "meshCols": 6,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_l_crease",
+      "name": "左眼双眼皮褶皱",
+      "role": "eye_l_crease",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_crease.png",
+      "zIndex": 55,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.74,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.18055555555555555
+      },
+      "bounds": {
+        "x": 448,
+        "y": 198,
+        "w": 74,
+        "h": 21
+      },
+      "meshCols": 6,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_r_closed",
+      "name": "右眼闭眼微笑弧线",
+      "role": "eye_r_closed",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_r_closed.png",
+      "zIndex": 56,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.74,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.1970486111111111
+      },
+      "bounds": {
+        "x": 347,
+        "y": 202,
+        "w": 86,
+        "h": 41
+      },
+      "meshCols": 8,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "eye_l_closed",
+      "name": "左眼闭眼微笑弧线",
+      "role": "eye_l_closed",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/eye_l_closed.png",
+      "zIndex": 57,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.74,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.1970486111111111
+      },
+      "bounds": {
+        "x": 455,
+        "y": 202,
+        "w": 73,
+        "h": 41
+      },
+      "meshCols": 8,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "mouth_cavity",
+      "name": "张口口腔内壁（蒙版基体）",
+      "role": "mouth_cavity",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/mouth_cavity.png",
+      "zIndex": 60,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2578125
+      },
+      "bounds": {
+        "x": 411,
+        "y": 279,
+        "w": 55,
+        "h": 45
+      },
+      "meshCols": 8,
+      "meshRows": 6,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "mouth_tongue",
+      "name": "舌头（口腔蒙版）",
+      "role": "mouth_tongue",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/mouth_tongue.png",
+      "zIndex": 61,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2578125
+      },
+      "bounds": {
+        "x": 419,
+        "y": 292,
+        "w": 42,
+        "h": 31
+      },
+      "meshCols": 6,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "mouth_cavity"
+    },
+    {
+      "id": "mouth_teeth",
+      "name": "上排牙齿（口腔蒙版）",
+      "role": "mouth_teeth",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/mouth_teeth.png",
+      "zIndex": 62,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2578125
+      },
+      "bounds": {
+        "x": 420,
+        "y": 283,
+        "w": 38,
+        "h": 13
+      },
+      "meshCols": 6,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset",
+      "clipBy": "mouth_cavity"
+    },
+    {
+      "id": "mouth_lip_open",
+      "name": "张口唇线",
+      "role": "mouth_lip_open",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/mouth_lip_open.png",
+      "zIndex": 63,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2578125
+      },
+      "bounds": {
+        "x": 408,
+        "y": 279,
+        "w": 61,
+        "h": 46
+      },
+      "meshCols": 8,
+      "meshRows": 6,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "mouth_pout",
+      "name": "嘟嘴 / O·U 圆唇",
+      "role": "mouth_pout",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/mouth_pout.png",
+      "zIndex": 64,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.77,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2578125
+      },
+      "bounds": {
+        "x": 417,
+        "y": 284,
+        "w": 37,
+        "h": 32
+      },
+      "meshCols": 6,
+      "meshRows": 6,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "mouth_closed",
+      "name": "闭口微笑唇线",
+      "role": "mouth_closed",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/mouth_closed.png",
+      "zIndex": 65,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.2578125
+      },
+      "bounds": {
+        "x": 410,
+        "y": 286,
+        "w": 57,
+        "h": 29
+      },
+      "meshCols": 8,
+      "meshRows": 4,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "brow_r",
+      "name": "右眉毛（画左）",
+      "role": "brow_r",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/brow_r.png",
+      "zIndex": 68,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.4444444444444444,
+        "y": 0.1675347222222222
+      },
+      "bounds": {
+        "x": 347,
+        "y": 175,
+        "w": 84,
+        "h": 36
+      },
+      "meshCols": 8,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "brow_l",
+      "name": "左眉毛（画右）",
+      "role": "brow_l",
+      "group": "face",
+      "imageUrl": "/presets/paladin-knight/parts/brow_l.png",
+      "zIndex": 69,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.76,
+      "pivot": {
+        "x": 0.5636574074074074,
+        "y": 0.1675347222222222
+      },
+      "bounds": {
+        "x": 448,
+        "y": 175,
+        "w": 77,
+        "h": 36
+      },
+      "meshCols": 8,
+      "meshRows": 2,
+      "physicsWeight": 0.0,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "hair_side_r",
+      "name": "右侧长鬓发（画左·二段物理）",
+      "role": "hair_side_r",
+      "group": "hair",
+      "imageUrl": "/presets/paladin-knight/parts/hair_side_r.png",
+      "zIndex": 72,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.8,
+      "pivot": {
+        "x": 0.38425925925925924,
+        "y": 0.1371527777777778
+      },
+      "bounds": {
+        "x": 257,
+        "y": 163,
+        "w": 124,
+        "h": 553
+      },
+      "meshCols": 10,
+      "meshRows": 16,
+      "physicsWeight": 0.88,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "hair_side_l",
+      "name": "左侧长鬓发（画右·二段物理）",
+      "role": "hair_side_l",
+      "group": "hair",
+      "imageUrl": "/presets/paladin-knight/parts/hair_side_l.png",
+      "zIndex": 73,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.8,
+      "pivot": {
+        "x": 0.6226851851851852,
+        "y": 0.1371527777777778
+      },
+      "bounds": {
+        "x": 490,
+        "y": 163,
+        "w": 124,
+        "h": 553
+      },
+      "meshCols": 10,
+      "meshRows": 16,
+      "physicsWeight": 0.88,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    },
+    {
+      "id": "front_hair",
+      "name": "中刘海与头顶发冠",
+      "role": "front_hair",
+      "group": "hair",
+      "imageUrl": "/presets/paladin-knight/parts/front_hair.png",
+      "zIndex": 76,
+      "visible": true,
+      "opacity": 1,
+      "depth": 0.88,
+      "pivot": {
+        "x": 0.5034722222222222,
+        "y": 0.07118055555555555
+      },
+      "bounds": {
+        "x": 280,
+        "y": 12,
+        "w": 297,
+        "h": 267
+      },
+      "meshCols": 14,
+      "meshRows": 12,
+      "physicsWeight": 0.55,
+      "followHead": 1.0,
+      "fullCanvas": false,
+      "source": "preset"
+    }
+  ]
+}
