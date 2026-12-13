@@ -38,15 +38,15 @@ Turn any 2D illustration into a 38-layer, 60 FPS animated Live2D VTuber avatar u
 ## Highlights
 
 - **AI-Powered 38-Layer Live2D Decomposition (No Live2D Cubism Required)**
-  - Uses official Google Gemini API (`gemini-nano-banana-3` + `gemini-4-hydrogen`) to split a single character illustration into cleanly inpainted RGBA layers: skull-locked front hair, twin-tails, side locks, ahoge, independent sclera/iris/highlights, stationary lower eyelashes, curved closed eyes, mutually exclusive mouth states, torso, and shoulder-pivoted arms.
-  - Export any rigged avatar as a **standard layered `.psd`** (Photoshop / Live2D Cubism compatible) or a portable **`.zip` live rig bundle**.
-- **60 FPS WebGL2 Stencil & 4x4 Cubic Bezier Engine**
-  - Triple-pass WebGL2 Stencil Buffer for crisp iris-inside-sclera clipping, dynamic anime bangs cast shadow onto face skin, and semi-transparent eyelashes/brows through bangs.
-  - Anatomically grounded rigging: stationary lower lashes during blink, zero-ghosting single-layer mouth transitions, subtle vertical breathing/mocap float (`bodyPosY`), and raglan shoulder-pivoted **dual-arm breathing sway**.
-  - Multi-segment damped pendulum physics for hair strands, twin-tails, ahoge, eye-jelly specular recoil, and hanging arm inertia.
-- **Local Real-Time 52-ARKit Face Tracking & Microphone Lip-Sync**
-  - Runs 100% locally in-browser via **MediaPipe Face Landmarker** (52 ARKit blendshapes + head 3D pose + vertical head float) with One-Euro low-latency filtering and privacy point-cloud mode.
-  - Real-time microphone audio lip-sync can run standalone or fused with camera tracking.
+  - Uses official Google Gemini API (`gemini-nano-banana-3` + `gemini-4-hydrogen`) to split a single character illustration into cleanly inpainted RGBA layers: forehead-overpainted face base, skull-locked bangs, twin-tails, side locks, ahoge, independent sclera/iris/highlights, stationary lower eyelashes, curved closed eyes, mutually exclusive mouth states, torso, and shoulder-tucked independent arms.
+  - Inspect layer quality with live **Exploded Layer View** and per-layer **Solo** mode; export as a **standard layered `.psd`** or portable **`.zip` live rig bundle**.
+- **60 FPS Full-Stack WebGL2 Live2D Engine (All 16 Core Live2D Techniques)**
+  - **Spherical 4×4 Warp Deformer & Bilinear 4-Corner Synthesis**: True facial depth differential + `ax × ay` diagonal corner synthesis, paired with an interactive **3×3 XY Corner Pad**, **diamond Keyform snap nodes**, live **Warp/Rotation Deformer visualization**, and **alpha-pruned ArtMesh**.
+  - **Boundary Seam Glue + Dynamic Draw Order + Clipping Masks**: Welds chin-to-neck, hair-root-to-crown, and shoulder seams against cracking at extreme angles; auto-swaps far-side ears/side-hair behind the face on deep head turns; triple-pass WebGL2 Stencil clipping masks with custom per-layer mask rebinding & invert mask.
+  - **Multi-Segment Pendulum Physics & Organic Idle**: 12 damped pendulum chains (hair, twin-tails, ahoge, eye-jelly, raglan arms, bust bounce) with 4 physics presets and 3 auto-blink cadences.
+- **Local Real-Time 52-ARKit Face Tracking & 5-Vowel Audio Lip-Sync**
+  - Runs 100% locally in-browser via **MediaPipe Face Landmarker** (52 ARKit blendshapes + head 3D pose + vertical float) with One-Euro low-latency filtering and privacy point-cloud mode.
+  - Multi-band formant **5-vowel (A/I/U/E/O) lip-sync** from either live microphone or **uploaded local audio files (MP3/WAV)** with a real-time 12-bar spectrum meter and 9 mutually exclusive expressions (including anime Troubled / `困り顔`).
 - **Single-Camera Cross-Process Sync (Web Studio + Desktop Pet + OBS)**
   - Start your webcam/microphone **once** in the web Studio and drive the web preview, the transparent **Windows / macOS Electron desktop pet**, and **OBS Browser Sources** simultaneously at real-time frame rate over a local SSE sync bus — avoiding Windows DirectShow single-process camera locks.
 - **Cross-Platform Borderless Transparent Desktop Pet (Windows & macOS)**
@@ -176,6 +176,7 @@ Float your Live2D avatar directly over PowerPoint, VS Code, browsers, or screen 
 | :--- | :--- | :--- |
 | Move avatar | Left-drag anywhere on avatar | Left-drag anywhere on avatar |
 | Resize avatar | Mouse wheel scroll on avatar | Trackpad / mouse wheel scroll |
+| One-click swap side (Left ⇄ Right) | Click **Side** or `Ctrl + Shift + S` | Click **Side** or `Cmd + Shift + S` |
 | Toggle click-through lock | `Ctrl + Shift + L` (or System Tray) | `Cmd + Shift + L` (or Menu Bar Tray) |
 | Hover micro-toolbar | Hover mouse over avatar | Hover mouse over avatar |
 | Right-click system tray | Taskbar notification tray icon | Top menu bar orange badge |

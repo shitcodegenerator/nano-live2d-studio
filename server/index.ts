@@ -9,10 +9,15 @@ import {
   DEFAULT_IMAGE_MODEL,
   DEFAULT_VISION_MODEL,
   decomposeCharacterPipeline,
+  detectCharacterLandmarks,
+  extractNative4LayersWithNB3,
+  extractPartByRole,
   formatGeminiError,
   generateCharacterWithNB3,
+  getGeminiErrorMeta,
   inferAspectRatio,
   isolateCharacterBackground,
+  planDecomposeSteps,
   regenerateSinglePart,
   resolveModels,
   testGeminiConnection,
@@ -38,11 +43,32 @@ function resolveRequestConfig(req: express.Request): GeminiConfig {
   };
 }
 
+function sendGeminiError(res: express.Response, err: unknown) {
+  const meta = getGeminiErrorMeta(err);
+  const httpStatus = meta.status >= 400 && meta.status <= 599 ? meta.status : 500;
+  res.status(httpStatus).json({
+    ok: false,
+    error: meta.error,
+    code: meta.code,
+    retryable: meta.retryable,
+    fatal: meta.fatal,
+  });
+}
+
+function createReqAbortController(req: express.Request): AbortController {
+  const ac = new AbortController();
+  req.on('close', () => {
+    if (!req.complete) ac.abort();
+  });
+  return ac;
+}
+
 app.get('/api/health', (_req, res) => {
   const hasServerKey = Boolean(process.env.GEMINI_API_KEY?.trim());
   res.json({
     ok: true,
     provider: 'google-gemini-v1beta',
+    orchestratedDecompose: true,
     hasServerKey,
     imageModel: process.env.IMAGE_MODEL?.trim() || DEFAULT_IMAGE_MODEL,
     visionModel: process.env.VISION_MODEL?.trim() || DEFAULT_VISION_MODEL,
@@ -50,53 +76,172 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.post('/api/test-connection', async (req, res) => {
+  const ac = createReqAbortController(req);
   try {
     const cfg = resolveRequestConfig(req);
     if (!cfg.apiKey) {
-      res.status(400).json({ ok: false, error: '请先填写 Google Gemini API Key' });
+      res.status(400).json({ ok: false, error: '请先填写 Google Gemini API Key', code: 'auth', retryable: false, fatal: true });
       return;
     }
-    const result = await testGeminiConnection(cfg);
+    const result = await testGeminiConnection(cfg, ac.signal);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ ok: false, error: formatGeminiError(err) });
+    sendGeminiError(res, err);
   }
 });
 
 app.post('/api/generate-character', async (req, res) => {
+  const ac = createReqAbortController(req);
   try {
     const cfg = resolveRequestConfig(req);
     if (!cfg.apiKey) {
-      res.status(400).json({ error: '请先在右上角「API 设置」或 .env 中配置 GEMINI_API_KEY' });
+      res.status(400).json({ error: '请先在右上角「API 设置」或 .env 中配置 GEMINI_API_KEY', code: 'auth', retryable: false, fatal: true });
       return;
     }
     const { prompt, referenceImage, aspectRatio, imageSize } = req.body || {};
     if (!prompt || typeof prompt !== 'string') {
-      res.status(400).json({ error: '请提供角色描述提示词' });
+      res.status(400).json({ error: '请提供角色描述提示词', code: 'bad_request', retryable: false, fatal: true });
       return;
     }
-    const result = await generateCharacterWithNB3(cfg, {
-      prompt,
-      referenceImage,
-      aspectRatio,
-      imageSize,
-    });
+    const result = await generateCharacterWithNB3(
+      cfg,
+      {
+        prompt,
+        referenceImage,
+        aspectRatio,
+        imageSize,
+      },
+      ac.signal
+    );
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) });
+    sendGeminiError(res, err);
+  }
+});
+
+app.post('/api/decompose/isolate', async (req, res) => {
+  const ac = createReqAbortController(req);
+  try {
+    const cfg = resolveRequestConfig(req);
+    if (!cfg.apiKey) {
+      res.status(400).json({ error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)', code: 'auth', retryable: false, fatal: true });
+      return;
+    }
+    const { imageUrl, aspectRatio, imageSize, width, height } = req.body || {};
+    if (!imageUrl || typeof imageUrl !== 'string') {
+      res.status(400).json({ error: '缺少源图像 imageUrl', code: 'bad_request', retryable: false, fatal: true });
+      return;
+    }
+    const out = await isolateCharacterBackground(
+      cfg,
+      imageUrl,
+      aspectRatio || inferAspectRatio(width, height),
+      imageSize || '1K',
+      ac.signal
+    );
+    res.json({ imageUrl: out });
+  } catch (err) {
+    sendGeminiError(res, err);
+  }
+});
+
+app.post('/api/decompose/landmarks', async (req, res) => {
+  const ac = createReqAbortController(req);
+  try {
+    const cfg = resolveRequestConfig(req);
+    if (!cfg.apiKey) {
+      res.status(400).json({ error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)', code: 'auth', retryable: false, fatal: true });
+      return;
+    }
+    const { imageUrl, mode } = req.body || {};
+    if (!imageUrl || typeof imageUrl !== 'string') {
+      res.status(400).json({ error: '缺少源图像 imageUrl', code: 'bad_request', retryable: false, fatal: true });
+      return;
+    }
+    const normalizedMode: DecomposeMode = mode === 'fast-layered' ? 'fast-layered' : 'precision-face';
+    const detected = await detectCharacterLandmarks(cfg, imageUrl, ac.signal);
+    const plan = planDecomposeSteps(normalizedMode, {
+      hasTwinTails: detected.hasTwinTails,
+      hasAhoge: detected.hasAhoge,
+      hasLongBackHair: detected.hasLongBackHair,
+    });
+    const models = resolveModels(cfg);
+    res.json({ ...detected, plan, imageModel: models.imageModel, visionModel: models.visionModel });
+  } catch (err) {
+    sendGeminiError(res, err);
+  }
+});
+
+app.post('/api/decompose/native-4layer', async (req, res) => {
+  const ac = createReqAbortController(req);
+  try {
+    const cfg = resolveRequestConfig(req);
+    if (!cfg.apiKey) {
+      res.status(400).json({ error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)', code: 'auth', retryable: false, fatal: true });
+      return;
+    }
+    const { imageUrl, landmarks, width, height, aspectRatio, imageSize, hasTwinTails, hasAhoge, hasLongBackHair } =
+      req.body || {};
+    if (!imageUrl || !landmarks) {
+      res.status(400).json({ error: '缺少参数 (imageUrl / landmarks)', code: 'bad_request', retryable: false, fatal: true });
+      return;
+    }
+    const parts = await extractNative4LayersWithNB3(cfg, imageUrl, landmarks, {
+      width: Number(width) || 864,
+      height: Number(height) || 1152,
+      aspectRatio,
+      imageSize: imageSize || '1K',
+      hasTwinTails,
+      hasAhoge,
+      hasLongBackHair,
+      signal: ac.signal,
+    });
+    res.json({ parts });
+  } catch (err) {
+    sendGeminiError(res, err);
+  }
+});
+
+app.post('/api/decompose/part', async (req, res) => {
+  const ac = createReqAbortController(req);
+  try {
+    const cfg = resolveRequestConfig(req);
+    if (!cfg.apiKey) {
+      res.status(400).json({ error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)', code: 'auth', retryable: false, fatal: true });
+      return;
+    }
+    const { imageUrl, role, landmarks, width, height, aspectRatio, imageSize, hasLongBackHair, customInstruction } =
+      req.body || {};
+    if (!imageUrl || !role || !landmarks) {
+      res.status(400).json({ error: '缺少参数 (imageUrl / role / landmarks)', code: 'bad_request', retryable: false, fatal: true });
+      return;
+    }
+    const part = await extractPartByRole(cfg, imageUrl, role, landmarks, {
+      width: Number(width) || 864,
+      height: Number(height) || 1152,
+      aspectRatio,
+      imageSize: imageSize || '1K',
+      hasLongBackHair,
+      customInstruction,
+      signal: ac.signal,
+      transientRetries: 0,
+    });
+    res.json({ part });
+  } catch (err) {
+    sendGeminiError(res, err);
   }
 });
 
 app.post('/api/decompose', async (req, res) => {
   const cfg = resolveRequestConfig(req);
   if (!cfg.apiKey) {
-    res.status(400).json({ error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)' });
+    res.status(400).json({ error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)', code: 'auth', retryable: false, fatal: true });
     return;
   }
 
   const { imageUrl, mode, imageSize, removeBgFirst, width, height } = req.body || {};
   if (!imageUrl || typeof imageUrl !== 'string') {
-    res.status(400).json({ error: '缺少源图像 imageUrl' });
+    res.status(400).json({ error: '缺少源图像 imageUrl', code: 'bad_request', retryable: false, fatal: true });
     return;
   }
 
@@ -106,8 +251,10 @@ app.post('/api/decompose', async (req, res) => {
   res.flushHeaders?.();
 
   let closed = false;
+  const ac = new AbortController();
   req.on('close', () => {
     closed = true;
+    ac.abort();
   });
 
   const sendEvent = (payload: Record<string, unknown>) => {
@@ -127,7 +274,7 @@ app.post('/api/decompose', async (req, res) => {
         stage: 'isolate',
         message: `正在调用 ${imageModel} 进行原生透明 Alpha 通道抠图...`,
       });
-      workingImage = await isolateCharacterBackground(cfg, imageUrl, aspectRatio, imageSize || '1K');
+      workingImage = await isolateCharacterBackground(cfg, imageUrl, aspectRatio, imageSize || '1K', ac.signal);
     }
 
     const result = await decomposeCharacterPipeline(
@@ -139,6 +286,8 @@ app.post('/api/decompose', async (req, res) => {
         aspectRatio,
         width: Number(width) || 864,
         height: Number(height) || 1152,
+        concurrency: 2,
+        signal: ac.signal,
       },
       (ev) => sendEvent(ev)
     );
@@ -151,9 +300,13 @@ app.post('/api/decompose', async (req, res) => {
       cleanSourceUrl: result.cleanSourceUrl,
     });
   } catch (err) {
+    const meta = getGeminiErrorMeta(err);
     sendEvent({
       stage: 'error',
-      error: formatGeminiError(err),
+      error: meta.error,
+      code: meta.code,
+      retryable: meta.retryable,
+      fatal: meta.fatal,
       done: true,
     });
   } finally {
@@ -162,15 +315,16 @@ app.post('/api/decompose', async (req, res) => {
 });
 
 app.post('/api/regenerate-part', async (req, res) => {
+  const ac = createReqAbortController(req);
   try {
     const cfg = resolveRequestConfig(req);
     if (!cfg.apiKey) {
-      res.status(400).json({ error: '请先配置 Google Gemini API Key' });
+      res.status(400).json({ error: '请先配置 Google Gemini API Key', code: 'auth', retryable: false, fatal: true });
       return;
     }
     const { sourceImageUrl, role, landmarks, width, height, imageSize, customInstruction } = req.body || {};
     if (!sourceImageUrl || !role || !landmarks) {
-      res.status(400).json({ error: '缺少重绘参数 (sourceImageUrl / role / landmarks)' });
+      res.status(400).json({ error: '缺少重绘参数 (sourceImageUrl / role / landmarks)', code: 'bad_request', retryable: false, fatal: true });
       return;
     }
     const part = await regenerateSinglePart(cfg, sourceImageUrl, role, landmarks, {
@@ -178,10 +332,11 @@ app.post('/api/regenerate-part', async (req, res) => {
       height,
       imageSize,
       customInstruction,
+      signal: ac.signal,
     });
     res.json({ part });
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) });
+    sendGeminiError(res, err);
   }
 });
 

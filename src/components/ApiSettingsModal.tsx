@@ -120,6 +120,16 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
             </p>
           </div>
 
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 flex items-start gap-2 text-[11.5px] leading-relaxed text-amber-900">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              {tr(
+                '重要说明：gemini-nano-banana-3（立绘生成与高精拆件）仅支持已在 Google AI Studio 绑定计费的 Paid Tier API Key。免费层 Key 虽可通过下方文本连通性测试，但执行生图/拆件会返回 429 额度为 0。',
+                'Note: gemini-nano-banana-3 (art generation & layer decomposition) requires a Paid Tier Gemini API Key with billing enabled in Google AI Studio. Free-tier keys pass the text connection check below but return HTTP 429 (quota limit 0) on image generation.'
+              )}
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold mb-1.5">{tr('图像拆件模型', 'Image Decomposition Model')}</label>

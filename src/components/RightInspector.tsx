@@ -5,8 +5,11 @@ import {
   ArrowUp,
   CaretDown,
   CaretRight,
+  Crosshair,
+  Cube,
   Eye,
   EyeSlash,
+  SelectionInverse,
   SlidersHorizontal,
   Sparkle,
   Stack,
@@ -14,36 +17,56 @@ import {
 } from '@phosphor-icons/react';
 import type {
   AvatarModel,
+  BlinkRate,
   PartGroup,
   PhysicsOutputs,
   RigParams,
   RigPart,
   ViewerSettings,
 } from '../types/rig';
-import { DEFAULT_RIG_PARAMS } from '../engine/presets';
+import {
+  DEFAULT_RIG_PARAMS,
+  PHYSICS_STYLE_PRESETS,
+} from '../engine/presets';
 import { getPartDisplayName, useI18n } from '../i18n';
+
+export type ToggleableSettingKey =
+  | 'autoBlink'
+  | 'autoBreath'
+  | 'physicsEnabled'
+  | 'glueEnabled'
+  | 'clippingMasksEnabled'
+  | 'dynamicDrawOrder'
+  | 'showDeformers'
+  | 'explodedView'
+  | 'bangsShadow'
+  | 'eyeThroughBangs';
 
 interface RightInspectorProps {
   darkUi: boolean;
   model: AvatarModel;
   params: RigParams;
+  dynamicZIds: string[];
   liveFrameRef: React.MutableRefObject<((params: RigParams, phys: PhysicsOutputs) => void) | null>;
   settings: ViewerSettings;
   highlightedPartId: string | null;
   hasApiKey: boolean;
   onParamChange: <K extends keyof RigParams>(key: K, value: RigParams[K]) => void;
+  onBatchParamsChange: (patch: Partial<RigParams>) => void;
   onResetParams: () => void;
-  onToggleSetting: (
-    key: 'autoBlink' | 'autoBreath' | 'physicsEnabled' | 'bangsShadow' | 'eyeThroughBangs'
-  ) => void;
+  onToggleSetting: (key: ToggleableSettingKey) => void;
+  onBlinkRateChange: (rate: BlinkRate) => void;
+  onTriggerBlinkNow: () => void;
+  onSoloPartChange: (partId: string | null) => void;
   onTogglePartVisible: (partId: string) => void;
   onChangePartOpacity: (partId: string, opacity: number) => void;
+  onChangePartClip: (partId: string, clipBy: string | undefined, invertMask?: boolean) => void;
   onMovePartZ: (partId: string, dir: 'up' | 'down') => void;
   onHighlightPart: (partId: string | null) => void;
   onRegeneratePart: (part: RigPart) => void;
 }
 
-type InspectorTab = 'params' | 'layers' | 'physics';
+type InspectorTab = 'params' | 'layers' | 'engine';
 
 interface ParamTrackDef {
   key: keyof RigParams;
@@ -53,6 +76,8 @@ interface ParamTrackDef {
   max: number;
   step: number;
   unit?: string;
+  /** Live2D Keyform snap diamond nodes along this parameter track. */
+  keyforms?: number[];
 }
 
 interface PhysMeterDef {
@@ -63,47 +88,64 @@ interface PhysMeterDef {
   max: number;
 }
 
-const PARAM_GROUPS: Array<{ id: string; title: string; titleEn: string; items: ParamTrackDef[] }> = [
+const PARAM_GROUPS: Array<{ id: string; title: string; titleEn: string; defaultOpen?: boolean; items: ParamTrackDef[] }> = [
   {
     id: 'head',
-    title: '头部 3D 姿态',
-    titleEn: 'Head 3D Pose',
+    title: '头部 3D 姿态与四角合成',
+    titleEn: 'Head 3D Pose & Corners',
+    defaultOpen: true,
     items: [
-      { key: 'angleX', label: '左右转 (Yaw)', labelEn: 'Yaw (X)', min: -30, max: 30, step: 0.5, unit: '°' },
-      { key: 'angleY', label: '上下抬 (Pitch)', labelEn: 'Pitch (Y)', min: -30, max: 30, step: 0.5, unit: '°' },
-      { key: 'angleZ', label: '歪头倾角 (Roll)', labelEn: 'Roll (Z)', min: -30, max: 30, step: 0.5, unit: '°' },
+      { key: 'angleX', label: '角度 X (左右转)', labelEn: 'Angle X (Yaw)', min: -30, max: 30, step: 0.5, unit: '°', keyforms: [-30, 0, 30] },
+      { key: 'angleY', label: '角度 Y (上下抬)', labelEn: 'Angle Y (Pitch)', min: -30, max: 30, step: 0.5, unit: '°', keyforms: [-30, 0, 30] },
+      { key: 'angleZ', label: '角度 Z (歪头轴)', labelEn: 'Angle Z (Roll)', min: -30, max: 30, step: 0.5, unit: '°', keyforms: [-30, 0, 30] },
     ],
   },
   {
     id: 'eyes',
     title: '眼部与视线',
     titleEn: 'Eyes & Gaze',
+    defaultOpen: true,
     items: [
-      { key: 'eyeLOpen', label: '左眼开合', labelEn: 'Left Eye Open', min: 0, max: 1.25, step: 0.01 },
-      { key: 'eyeROpen', label: '右眼开合', labelEn: 'Right Eye Open', min: 0, max: 1.25, step: 0.01 },
-      { key: 'eyeBallX', label: '视线水平 X', labelEn: 'Gaze X', min: -1, max: 1, step: 0.02 },
-      { key: 'eyeBallY', label: '视线垂直 Y', labelEn: 'Gaze Y', min: -1, max: 1, step: 0.02 },
+      { key: 'eyeLOpen', label: '左眼开合', labelEn: 'Left Eye Open', min: 0, max: 1.25, step: 0.01, keyforms: [0, 1, 1.25] },
+      { key: 'eyeROpen', label: '右眼开合', labelEn: 'Right Eye Open', min: 0, max: 1.25, step: 0.01, keyforms: [0, 1, 1.25] },
+      { key: 'eyeBallX', label: '视线水平 X', labelEn: 'Gaze X', min: -1, max: 1, step: 0.02, keyforms: [-1, 0, 1] },
+      { key: 'eyeBallY', label: '视线垂直 Y', labelEn: 'Gaze Y', min: -1, max: 1, step: 0.02, keyforms: [-1, 0, 1] },
       { key: 'eyeLSmile', label: '左眼笑弧', labelEn: 'Left Eye Smile', min: 0, max: 1, step: 0.01 },
       { key: 'eyeRSmile', label: '右眼笑弧', labelEn: 'Right Eye Smile', min: 0, max: 1, step: 0.01 },
     ],
   },
   {
     id: 'face',
-    title: '眉眼微表情与双颊',
+    title: '眉眼微表情与口型',
     titleEn: 'Brows, Mouth & Cheeks',
+    defaultOpen: true,
     items: [
+      { key: 'mouthOpenY', label: '张口幅度', labelEn: 'Mouth Open', min: 0, max: 1, step: 0.01, keyforms: [0, 0.5, 1] },
+      { key: 'mouthForm', label: '嘴角微笑', labelEn: 'Mouth Form', min: -1, max: 1, step: 0.02, keyforms: [-1, 0, 1] },
       { key: 'browLY', label: '左眉高度', labelEn: 'Left Brow Y', min: -1, max: 1, step: 0.02 },
       { key: 'browRY', label: '右眉高度', labelEn: 'Right Brow Y', min: -1, max: 1, step: 0.02 },
-      { key: 'mouthOpenY', label: '张口幅度', labelEn: 'Mouth Open', min: 0, max: 1, step: 0.01 },
-      { key: 'mouthForm', label: '嘴角微笑', labelEn: 'Mouth Smile', min: -1, max: 1, step: 0.02 },
       { key: 'cheekPuff', label: '鼓腮变形', labelEn: 'Cheek Puff', min: 0, max: 1, step: 0.02 },
       { key: 'cheekBlush', label: '脸颊红晕', labelEn: 'Cheek Blush', min: 0, max: 1, step: 0.02 },
     ],
   },
   {
+    id: 'advanced',
+    title: '精细眉角与元音口型',
+    titleEn: 'Advanced Brows & Vowels',
+    defaultOpen: false,
+    items: [
+      { key: 'browLAngle', label: '左眉倾角', labelEn: 'Left Brow Angle', min: -1, max: 1, step: 0.02, keyforms: [-1, 0, 1] },
+      { key: 'browRAngle', label: '右眉倾角', labelEn: 'Right Brow Angle', min: -1, max: 1, step: 0.02, keyforms: [-1, 0, 1] },
+      { key: 'mouthFunnel', label: 'O 型圆嘴', labelEn: 'Mouth Funnel (O)', min: 0, max: 1, step: 0.02 },
+      { key: 'mouthPucker', label: 'U 型嘟嘴', labelEn: 'Mouth Pucker (U)', min: 0, max: 1, step: 0.02 },
+      { key: 'eyeSparkle', label: '瞳孔星芒高光', labelEn: 'Eye Sparkle', min: 0, max: 1, step: 0.02 },
+    ],
+  },
+  {
     id: 'body',
-    title: '身体与胸廓呼吸',
+    title: '身体、双臂与呼吸',
     titleEn: 'Body, Arms & Breathing',
+    defaultOpen: true,
     items: [
       { key: 'bodyAngleX', label: '身体左右摆', labelEn: 'Body Yaw X', min: -15, max: 15, step: 0.5, unit: '°' },
       { key: 'bodyAngleY', label: '身体前后仰', labelEn: 'Body Pitch Y', min: -10, max: 10, step: 0.5, unit: '°' },
@@ -132,6 +174,18 @@ const GROUP_FILTERS: Array<{ id: 'all' | PartGroup; label: string; labelEn: stri
   { id: 'body', label: '身体', labelEn: 'Body' },
 ];
 
+const CORNER_9_POINTS: Array<{ ax: number; ay: number; title: string; titleEn: string }> = [
+  { ax: -30, ay: 30, title: '左上角合成', titleEn: 'Top-Left Corner' },
+  { ax: 0, ay: 30, title: '正抬头', titleEn: 'Up' },
+  { ax: 30, ay: 30, title: '右上角合成', titleEn: 'Top-Right Corner' },
+  { ax: -30, ay: 0, title: '正左转', titleEn: 'Left' },
+  { ax: 0, ay: 0, title: '正面居中', titleEn: 'Center' },
+  { ax: 30, ay: 0, title: '正右转', titleEn: 'Right' },
+  { ax: -30, ay: -30, title: '左下角合成', titleEn: 'Bottom-Left Corner' },
+  { ax: 0, ay: -30, title: '正低头', titleEn: 'Down' },
+  { ax: 30, ay: -30, title: '右下角合成', titleEn: 'Bottom-Right Corner' },
+];
+
 interface TrackDomRefs {
   fill: HTMLDivElement | null;
   thumb: HTMLDivElement | null;
@@ -140,13 +194,13 @@ interface TrackDomRefs {
 
 function formatVal(val: number, unit?: string): string {
   if (unit === '°') return `${val >= 0 ? '+' : ''}${val.toFixed(1)}°`;
-  return `${val >= 0 && Math.abs(val) > 0.004 ? '' : ''}${val.toFixed(2)}`;
+  return `${val.toFixed(2)}`;
 }
 
 function paintBarDom(dom: TrackDomRefs | undefined, val: number, min: number, max: number, unit?: string): void {
   if (!dom) return;
   const clamped = Math.max(min, Math.min(max, val));
-  const norm = (clamped - min) / Math.max(1e-6, max - min); // [0..1]
+  const norm = (clamped - min) / Math.max(1e-6, max - min);
   const isBipolar = min < 0 && max > 0;
 
   if (dom.fill) {
@@ -173,15 +227,21 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   darkUi,
   model,
   params,
+  dynamicZIds,
   liveFrameRef,
   settings,
   highlightedPartId,
   hasApiKey,
   onParamChange,
+  onBatchParamsChange,
   onResetParams,
   onToggleSetting,
+  onBlinkRateChange,
+  onTriggerBlinkNow,
+  onSoloPartChange,
   onTogglePartVisible,
   onChangePartOpacity,
+  onChangePartClip,
   onMovePartZ,
   onHighlightPart,
   onRegeneratePart,
@@ -189,10 +249,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const { locale, isEn, tr } = useI18n();
   const [tab, setTab] = useState<InspectorTab>('params');
   const [layerFilter, setLayerFilter] = useState<'all' | PartGroup>('all');
+  const [expandedMaskPartId, setExpandedMaskPartId] = useState<string | null>(null);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     head: true,
     eyes: true,
     face: true,
+    advanced: false,
     body: true,
     physLive: true,
   });
@@ -200,7 +262,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   // Direct DOM refs updated at true 60 FPS with ZERO React re-renders
   const paramDomMap = useRef<Map<string, TrackDomRefs>>(new Map());
   const physDomMap = useRef<Map<string, TrackDomRefs>>(new Map());
+  const xyDotRef = useRef<HTMLDivElement | null>(null);
   const draggingKeyRef = useRef<keyof RigParams | null>(null);
+  const draggingXYRef = useRef(false);
 
   const registerParamRef = (key: string, field: keyof TrackDomRefs) => (el: any) => {
     const entry = paramDomMap.current.get(key) || { fill: null, thumb: null, value: null };
@@ -214,7 +278,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     physDomMap.current.set(key, entry);
   };
 
-  // Subscribe to 60 FPS live WebGL2 frame stream -> animates all telemetry tracks smoothly!
+  // Subscribe to 60 FPS live WebGL2 frame stream -> animates all telemetry tracks & 3x3 XY Pad dot!
   useEffect(() => {
     liveFrameRef.current = (liveP: RigParams, livePhys: PhysicsOutputs) => {
       for (const group of PARAM_GROUPS) {
@@ -225,6 +289,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       }
       for (const m of PHYS_METERS) {
         paintBarDom(physDomMap.current.get(m.key), livePhys[m.key], m.min, m.max);
+      }
+      if (xyDotRef.current && !draggingXYRef.current) {
+        const px = ((liveP.angleX + 30) / 60) * 80 + 10;
+        const py = ((30 - liveP.angleY) / 60) * 76 + 12;
+        xyDotRef.current.style.left = `${Math.max(6, Math.min(94, px))}%`;
+        xyDotRef.current.style.top = `${Math.max(8, Math.min(92, py))}%`;
       }
     };
     return () => {
@@ -242,9 +312,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     onParamChange(def.key, clamped as any);
   };
 
-  const panelCls = darkUi
-    ? 'studio-panel-dark text-zinc-100'
-    : 'studio-panel-light text-zinc-900';
+  const scrubXYPad = (el: HTMLDivElement, clientX: number, clientY: number) => {
+    const rect = el.getBoundingClientRect();
+    const rawRx = (clientX - rect.left) / Math.max(1, rect.width);
+    const rawRy = (clientY - rect.top) / Math.max(1, rect.height);
+    const rx = Math.max(0, Math.min(1, (rawRx - 0.1) / 0.8));
+    const ry = Math.max(0, Math.min(1, (rawRy - 0.12) / 0.76));
+    const angleX = Number(((rx * 2 - 1) * 30).toFixed(1));
+    const angleY = Number(((1 - ry * 2) * 30).toFixed(1));
+    if (xyDotRef.current) {
+      xyDotRef.current.style.left = `${rx * 80 + 10}%`;
+      xyDotRef.current.style.top = `${ry * 76 + 12}%`;
+    }
+    onBatchParamsChange({
+      angleX,
+      angleY,
+      bodyAngleX: Number((angleX * 0.28).toFixed(1)),
+      bodyAngleY: Number((angleY * 0.2).toFixed(1)),
+    });
+  };
+
+  const panelCls = darkUi ? 'studio-panel-dark text-zinc-100' : 'studio-panel-light text-zinc-900';
   const subCls = darkUi ? 'text-zinc-400' : 'text-zinc-500';
   const dividerCls = darkUi ? 'border-white/8' : 'border-zinc-900/8';
   const trackBg = darkUi ? 'bg-white/10' : 'bg-zinc-900/10';
@@ -254,11 +342,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     .sort((a, b) => b.zIndex - a.zIndex)
     .filter((p) => (layerFilter === 'all' ? true : p.group === layerFilter));
 
+  const dynamicZSet = new Set(dynamicZIds);
+
   return (
     <aside
-      className={`fixed right-4 top-[68px] bottom-[106px] z-20 w-[276px] rounded-2xl border flex flex-col overflow-hidden pointer-events-auto transition-colors ${panelCls}`}
+      className={`fixed right-4 top-[68px] bottom-[106px] z-20 w-[284px] rounded-2xl border flex flex-col overflow-hidden pointer-events-auto transition-colors ${panelCls}`}
     >
-      {/* Tab Header */}
+      {/* 3-Tab Header */}
       <div className={`px-2.5 pt-2.5 pb-2 border-b ${dividerCls}`}>
         <div
           className={`grid grid-cols-3 gap-1 p-1 rounded-xl ${
@@ -267,8 +357,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         >
           {[
             { id: 'params' as const, label: tr('实时参数', 'Params'), icon: SlidersHorizontal },
-            { id: 'layers' as const, label: `${tr('图层', 'Layers')} ${model.parts.length}`, icon: Stack },
-            { id: 'physics' as const, label: tr('物理', 'Physics'), icon: Wind },
+            {
+              id: 'layers' as const,
+              label: `${tr('图层', 'Layers')} ${model.parts.length}`,
+              icon: Stack,
+              dot: Boolean(settings.soloPartId || settings.explodedView),
+            },
+            { id: 'engine' as const, label: tr('引擎', 'Engine'), icon: Wind },
           ].map((t) => {
             const Icon = t.icon;
             const active = tab === t.id;
@@ -277,7 +372,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
-                className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-semibold transition active:scale-[0.98] cursor-pointer whitespace-nowrap ${
+                className={`relative inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-[10.5px] font-semibold transition active:scale-[0.98] cursor-pointer whitespace-nowrap ${
                   active
                     ? 'bg-orange-600 text-white shadow-xs'
                     : darkUi
@@ -285,20 +380,23 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     : 'text-zinc-600 hover:text-zinc-900'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" weight={active ? 'fill' : 'regular'} />
+                <Icon className="w-3.5 h-3.5 shrink-0" weight={active ? 'fill' : 'regular'} />
                 {t.label}
+                {t.dot && !active && (
+                  <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-orange-500" />
+                )}
               </button>
             );
           })}
         </div>
       </div>
 
-      {/* TAB 1: LIVE 60FPS TELEMETRY BARS */}
+      {/* TAB 1: LIVE 60FPS TELEMETRY BARS + 3x3 XY CORNER SYNTHESIS PAD + KEYFORM DIAMONDS */}
       {tab === 'params' && (
         <div className="flex-1 overflow-y-auto studio-scroll px-3 py-2.5 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className={`text-[10.5px] ${subCls}`}>
-              {tr('随动作实时联动 · 拖拽覆盖 / 双击归零', 'Live 60FPS · Drag override / Dbl-click reset')}
+              {tr('60FPS 联动 · 点菱形吸附关键形变', '60FPS · Click ◇ for Keyforms')}
             </span>
             <button
               type="button"
@@ -315,7 +413,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </div>
 
           {PARAM_GROUPS.map((group) => {
-            const isOpen = openGroups[group.id] ?? true;
+            const isOpen = openGroups[group.id] ?? group.defaultOpen ?? true;
             return (
               <div key={group.id} className={`pt-2 border-t ${dividerCls}`}>
                 <button
@@ -333,6 +431,81 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
                 {isOpen && (
                   <div className="mt-2 space-y-2.5">
+                    {/* #08 Synthesize Corners: 3x3 Magnetic XY Pose Pad right inside Head 3D Pose */}
+                    {group.id === 'head' && (
+                      <div className={`rounded-xl border p-2 ${subCardCls}`}>
+                        <div className="flex items-center justify-between text-[10px] mb-1.5">
+                          <span className={`font-semibold ${subCls}`}>
+                            {tr('九宫格视角盘 (四隅自动合成)', '3×3 XY Pad (Corner Synthesis)')}
+                          </span>
+                          <span className="font-mono-num text-[9.5px] text-orange-600 dark:text-orange-400">
+                            XY ±30°
+                          </span>
+                        </div>
+                        <div
+                          role="application"
+                          aria-label={tr('九宫格头部角度控制器', '3x3 Head Angle Pad')}
+                          onPointerDown={(e) => {
+                            const el = e.currentTarget;
+                            el.setPointerCapture(e.pointerId);
+                            draggingXYRef.current = true;
+                            scrubXYPad(el, e.clientX, e.clientY);
+                          }}
+                          onPointerMove={(e) => {
+                            if (!draggingXYRef.current) return;
+                            scrubXYPad(e.currentTarget, e.clientX, e.clientY);
+                          }}
+                          onPointerUp={(e) => {
+                            draggingXYRef.current = false;
+                            if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                              e.currentTarget.releasePointerCapture(e.pointerId);
+                            }
+                          }}
+                          className={`relative h-[86px] w-full rounded-lg border cursor-crosshair select-none touch-none overflow-hidden ${
+                            darkUi ? 'bg-zinc-950/60 border-white/10' : 'bg-white/75 border-zinc-900/10'
+                          }`}
+                        >
+                          {/* Subtle center axes */}
+                          <div className={`absolute inset-y-0 left-1/2 w-px ${darkUi ? 'bg-white/10' : 'bg-zinc-900/10'}`} />
+                          <div className={`absolute inset-x-0 top-1/2 h-px ${darkUi ? 'bg-white/10' : 'bg-zinc-900/10'}`} />
+                          {/* 9 clickable magnetic Keyform / Corner dots */}
+                          {CORNER_9_POINTS.map((pt, idx) => {
+                            const leftPct = ((pt.ax + 30) / 60) * 80 + 10;
+                            const topPct = ((30 - pt.ay) / 60) * 76 + 12;
+                            const isCorner = pt.ax !== 0 && pt.ay !== 0;
+                            return (
+                              <button
+                                key={idx}
+                                type="button"
+                                title={isEn ? pt.titleEn : pt.title}
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  onBatchParamsChange({
+                                    angleX: pt.ax,
+                                    angleY: pt.ay,
+                                    bodyAngleX: Number((pt.ax * 0.28).toFixed(1)),
+                                    bodyAngleY: Number((pt.ay * 0.2).toFixed(1)),
+                                  });
+                                }}
+                                style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                                className={`absolute -translate-x-1/2 -translate-y-1/2 transition hover:scale-150 cursor-pointer ${
+                                  isCorner
+                                    ? 'w-2 h-2 rotate-45 rounded-[1px] border border-sky-500/75 bg-sky-500/20'
+                                    : 'w-2 h-2 rounded-full bg-zinc-400/55 hover:bg-orange-500'
+                                }`}
+                              />
+                            );
+                          })}
+                          {/* Live 60FPS indicator handle */}
+                          <div
+                            ref={xyDotRef}
+                            className="absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-orange-600/90 border-2 border-white shadow-sm pointer-events-none"
+                            style={{ left: '50%', top: '50%' }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
                     {group.items.map((item) => {
                       const isBipolar = item.min < 0 && item.max > 0;
                       const zeroPct = isBipolar ? ((0 - item.min) / (item.max - item.min)) * 100 : 0;
@@ -396,6 +569,28 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                                 style={{ left: isBipolar ? `${zeroPct}%` : '0%', width: '0%' }}
                               />
                             </div>
+                            {/* #07 Live2D Diamond Keyform Snap Nodes */}
+                            {item.keyforms?.map((kfVal) => {
+                              const kfPct = ((kfVal - item.min) / Math.max(1e-6, item.max - item.min)) * 100;
+                              return (
+                                <button
+                                  key={kfVal}
+                                  type="button"
+                                  title={`${tr('吸附关键形变', 'Snap Keyform')}: ${formatVal(kfVal, item.unit)}`}
+                                  onPointerDown={(e) => {
+                                    e.stopPropagation();
+                                    paintBarDom(paramDomMap.current.get(item.key), kfVal, item.min, item.max, item.unit);
+                                    onParamChange(item.key, kfVal as any);
+                                  }}
+                                  style={{ left: `${kfPct}%` }}
+                                  className={`absolute -bottom-0.5 -translate-x-1/2 w-[6px] h-[6px] rotate-45 border transition hover:scale-150 cursor-pointer ${
+                                    darkUi
+                                      ? 'border-sky-400/80 bg-zinc-900 hover:bg-sky-400'
+                                      : 'border-sky-600/80 bg-white hover:bg-sky-500'
+                                  }`}
+                                />
+                              );
+                            })}
                             <div
                               ref={registerParamRef(item.key, 'thumb')}
                               className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-orange-600 border-[1.5px] border-white shadow-xs transition-transform group-hover:scale-125 pointer-events-none"
@@ -411,7 +606,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             );
           })}
 
-          {/* Live Secondary Physics Readout Bars (Read-only real-time spring telemetry) */}
+          {/* Live Secondary Physics Readout Bars */}
           <div className={`pt-2 border-t ${dividerCls}`}>
             <button
               type="button"
@@ -458,31 +653,61 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         </div>
       )}
 
-      {/* TAB 2: LAYER STACK */}
+      {/* TAB 2: LAYER STACK (#01 Exploded, #02 Solo Inpaint Inspect, #11 Clipping Mask Bind, #12 Dynamic Z Badge) */}
       {tab === 'layers' && (
         <div className="flex-1 flex flex-col overflow-hidden">
-          <div className={`px-3 py-2 border-b ${dividerCls} flex flex-wrap gap-1`}>
-            {GROUP_FILTERS.map((f) => (
+          <div className={`px-3 py-2 border-b ${dividerCls} space-y-1.5`}>
+            <div className="flex items-center justify-between gap-1.5">
               <button
-                key={f.id}
                 type="button"
-                onClick={() => setLayerFilter(f.id)}
-                className={`rounded-lg px-2 py-0.5 text-[10.5px] font-medium transition cursor-pointer ${
-                  layerFilter === f.id
-                    ? 'bg-orange-600 text-white'
+                onClick={() => onToggleSetting('explodedView')}
+                className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg border py-1 text-[10.5px] font-semibold transition cursor-pointer ${
+                  settings.explodedView
+                    ? 'bg-orange-600 border-orange-600 text-white'
                     : darkUi
-                    ? 'bg-white/6 text-zinc-300 hover:bg-white/12'
-                    : 'bg-zinc-900/5 text-zinc-600 hover:bg-zinc-900/10'
+                    ? 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10'
+                    : 'border-zinc-900/10 bg-zinc-900/4 text-zinc-700 hover:bg-zinc-900/8'
                 }`}
               >
-                {isEn ? f.labelEn : f.label}
+                <Cube className="w-3.5 h-3.5" weight={settings.explodedView ? 'fill' : 'regular'} />
+                {tr('爆炸分层视图', 'Exploded View')}
               </button>
-            ))}
+              {settings.soloPartId && (
+                <button
+                  type="button"
+                  onClick={() => onSoloPartChange(null)}
+                  className="rounded-lg bg-sky-600 text-white px-2 py-1 text-[10.5px] font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  {tr('退出独显', 'Exit Solo')}
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {GROUP_FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setLayerFilter(f.id)}
+                  className={`rounded-lg px-2 py-0.5 text-[10.5px] font-medium transition cursor-pointer ${
+                    layerFilter === f.id
+                      ? 'bg-orange-600 text-white'
+                      : darkUi
+                      ? 'bg-white/6 text-zinc-300 hover:bg-white/12'
+                      : 'bg-zinc-900/5 text-zinc-600 hover:bg-zinc-900/10'
+                  }`}
+                >
+                  {isEn ? f.labelEn : f.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto studio-scroll p-2.5 space-y-1.5">
             {sortedParts.map((part) => {
               const isHi = highlightedPartId === part.id;
+              const isSolo = settings.soloPartId === part.id;
+              const isDynZ = dynamicZSet.has(part.id);
+              const isMaskOpen = expandedMaskPartId === part.id;
               const partName = getPartDisplayName(part.role, part.name, locale);
               return (
                 <div
@@ -490,7 +715,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   onMouseEnter={() => onHighlightPart(part.id)}
                   onMouseLeave={() => onHighlightPart(null)}
                   className={`rounded-xl border p-2 transition ${
-                    isHi
+                    isSolo
+                      ? 'border-sky-500/80 bg-sky-500/10'
+                      : isHi
                       ? 'border-orange-500/70 bg-orange-500/10'
                       : subCardCls
                   }`}
@@ -500,12 +727,33 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       <img src={part.imageUrl} alt={partName} className="w-full h-full object-contain" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-semibold truncate">{partName}</div>
+                      <div className="flex items-center gap-1">
+                        <span className="text-[11px] font-semibold truncate">{partName}</span>
+                        {isDynZ && (
+                          <span className="px-1 py-0.2 rounded bg-orange-500/20 text-orange-600 dark:text-orange-300 text-[8.5px] font-bold shrink-0">
+                            {tr('动态Z', 'DynZ')}
+                          </span>
+                        )}
+                      </div>
                       <div className={`text-[9.5px] font-mono-num ${subCls}`}>
                         Z{part.zIndex} · {Math.round(part.bounds.w)}×{Math.round(part.bounds.h)}
-                        {part.clipBy ? tr(' · 蒙版', ' · Mask') : ''}
+                        {part.clipBy ? (part.invertMask ? tr(' · 反蒙版', ' · InvMask') : tr(' · 蒙版', ' · Mask')) : ''}
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      title={tr('单层独显（检查遮挡补全/透明边缘）', 'Solo layer (inspect inpainting)')}
+                      onClick={() => onSoloPartChange(isSolo ? null : part.id)}
+                      className={`p-1 rounded-lg cursor-pointer ${
+                        isSolo
+                          ? 'bg-sky-600 text-white'
+                          : darkUi
+                          ? 'text-zinc-400 hover:bg-white/10 hover:text-zinc-100'
+                          : 'text-zinc-500 hover:bg-zinc-900/8 hover:text-zinc-900'
+                      }`}
+                    >
+                      <Crosshair className="w-3.5 h-3.5" weight={isSolo ? 'fill' : 'regular'} />
+                    </button>
                     <button
                       type="button"
                       title={part.visible ? tr('隐藏图层', 'Hide Layer') : tr('显示图层', 'Show Layer')}
@@ -522,7 +770,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     </button>
                   </div>
 
-                  <div className="mt-1.5 flex items-center gap-1.5">
+                  <div className="mt-1.5 flex items-center gap-1">
                     <input
                       type="range"
                       min={0}
@@ -532,6 +780,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       onChange={(e) => onChangePartOpacity(part.id, parseFloat(e.target.value))}
                       className="studio-slider flex-1"
                     />
+                    <button
+                      type="button"
+                      title={tr('绑定/切换裁剪蒙版 (Clipping Mask)', 'Configure Clipping Mask')}
+                      onClick={() => setExpandedMaskPartId(isMaskOpen ? null : part.id)}
+                      className={`p-1 rounded-lg border cursor-pointer ${
+                        part.clipBy
+                          ? 'border-sky-500/45 text-sky-600 dark:text-sky-400 bg-sky-500/10'
+                          : darkUi
+                          ? 'border-white/10 hover:bg-white/10'
+                          : 'border-zinc-900/10 hover:bg-zinc-900/6'
+                      }`}
+                    >
+                      <SelectionInverse className="w-3 h-3" />
+                    </button>
                     <button
                       type="button"
                       title={tr('上移图层', 'Move Layer Up')}
@@ -563,6 +825,44 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {/* Inline Clipping Mask Editor (#11) */}
+                  {isMaskOpen && (
+                    <div className={`mt-2 pt-2 border-t flex items-center gap-1.5 text-[10px] ${dividerCls}`}>
+                      <select
+                        value={part.clipBy || ''}
+                        onChange={(e) => onChangePartClip(part.id, e.target.value || undefined, part.invertMask)}
+                        className={`flex-1 rounded-lg border px-1.5 py-1 text-[10px] outline-none ${
+                          darkUi ? 'bg-zinc-900 border-white/12 text-zinc-100' : 'bg-white border-zinc-900/15 text-zinc-800'
+                        }`}
+                      >
+                        <option value="">{tr('无裁剪蒙版', 'No Clipping Mask')}</option>
+                        {model.parts
+                          .filter((other) => other.id !== part.id)
+                          .map((other) => (
+                            <option key={other.id} value={other.id}>
+                              {tr('裁切至: ', 'Clip to: ')}
+                              {getPartDisplayName(other.role, other.name, locale)}
+                            </option>
+                          ))}
+                      </select>
+                      {part.clipBy && (
+                        <button
+                          type="button"
+                          onClick={() => onChangePartClip(part.id, part.clipBy, !part.invertMask)}
+                          className={`rounded-lg border px-2 py-1 text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
+                            part.invertMask
+                              ? 'bg-sky-600 border-sky-600 text-white'
+                              : darkUi
+                              ? 'border-white/12 text-zinc-300'
+                              : 'border-zinc-900/12 text-zinc-600'
+                          }`}
+                        >
+                          {tr('反选', 'Invert')}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -570,16 +870,23 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         </div>
       )}
 
-      {/* TAB 3: PHYSICS & ENGINE TOGGLES */}
-      {tab === 'physics' && (
+      {/* TAB 4: LIVE2D ENGINE & PHYSICS (#04/#05/#09/#10/#11/#12/#13) */}
+      {tab === 'engine' && (
         <div className="flex-1 overflow-y-auto studio-scroll p-3 space-y-3">
           <div className="space-y-1.5">
+            <div className={`text-[10.5px] font-semibold ${subCls}`}>
+              {tr('Live2D 核心渲染管线（支持实时开关对比）', 'Live2D Core Pipeline (Live A/B Toggles)')}
+            </div>
             {[
+              { key: 'glueEnabled' as const, label: tr('胶水接缝缝合 (Glue)', 'Seam Glue Welding') },
+              { key: 'clippingMasksEnabled' as const, label: tr('裁剪蒙版 (Clipping Mask)', 'Clipping Masks (Stencil)') },
+              { key: 'dynamicDrawOrder' as const, label: tr('动态描画顺 (Dynamic Draw Order)', 'Dynamic Draw Order') },
+              { key: 'showDeformers' as const, label: tr('曲面与旋转变形器视图', 'Warp & Rotation Deformers') },
+              { key: 'bangsShadow' as const, label: tr('刘海动态投影 (Stencil)', 'Bangs Cast Shadow') },
+              { key: 'eyeThroughBangs' as const, label: tr('透刘海眉眼叠层', 'Eyes Through Bangs') },
               { key: 'physicsEnabled' as const, label: tr('多段摆锤与果冻物理', 'Pendulum & Eye-Jelly Physics') },
               { key: 'autoBreath' as const, label: tr('有机待机呼吸与微摆', 'Organic Idle & Breathing') },
               { key: 'autoBlink' as const, label: tr('自然不对称自动眨眼', 'Natural Auto-Blink') },
-              { key: 'bangsShadow' as const, label: tr('刘海动态投影 (Stencil)', 'Bangs Cast Shadow (Stencil)') },
-              { key: 'eyeThroughBangs' as const, label: tr('透刘海眉眼叠层', 'Eyes Through Bangs Overlay') },
             ].map((item) => {
               const on = settings[item.key];
               return (
@@ -587,11 +894,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   key={item.key}
                   type="button"
                   onClick={() => onToggleSetting(item.key)}
-                  className={`w-full flex items-center justify-between rounded-xl border px-3 py-2 text-[11.5px] font-medium transition cursor-pointer ${subCardCls}`}
+                  className={`w-full flex items-center justify-between rounded-xl border px-3 py-1.5 text-[11px] font-medium transition cursor-pointer ${subCardCls}`}
                 >
                   <span>{item.label}</span>
                   <span
-                    className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center ${
+                    className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
                       on ? 'bg-orange-600 justify-end' : darkUi ? 'bg-zinc-700 justify-start' : 'bg-zinc-300 justify-start'
                     }`}
                   >
@@ -602,7 +909,71 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             })}
           </div>
 
-          <div className={`pt-3 border-t ${dividerCls} space-y-3`}>
+          {/* #13 Auto-Blink Rate & Instant Blink Test */}
+          <div className={`pt-2.5 border-t ${dividerCls} space-y-1.5`}>
+            <div className="flex items-center justify-between">
+              <span className={`text-[10.5px] font-semibold ${subCls}`}>
+                {tr('眨眼频率与测试', 'Blink Cadence & Test')}
+              </span>
+              <button
+                type="button"
+                onClick={onTriggerBlinkNow}
+                className="rounded-lg bg-orange-600/15 text-orange-600 dark:text-orange-400 hover:bg-orange-600/25 px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+              >
+                {tr('立刻眨眼', 'Blink Now')}
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  { id: 'calm', zh: '安静', en: 'Calm' },
+                  { id: 'normal', zh: '标准', en: 'Normal' },
+                  { id: 'lively', zh: '活泼', en: 'Lively' },
+                ] as const
+              ).map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => onBlinkRateChange(r.id)}
+                  className={`rounded-lg py-1 text-[10.5px] font-semibold transition cursor-pointer ${
+                    settings.blinkRate === r.id
+                      ? 'bg-orange-600 text-white'
+                      : darkUi
+                      ? 'bg-white/6 text-zinc-300 hover:bg-white/12'
+                      : 'bg-zinc-900/5 text-zinc-600 hover:bg-zinc-900/10'
+                  }`}
+                >
+                  {isEn ? r.en : r.zh}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* #09 Physics Style Presets + Sliders */}
+          <div className={`pt-2.5 border-t ${dividerCls} space-y-2.5`}>
+            <div>
+              <div className={`text-[10.5px] font-semibold mb-1.5 ${subCls}`}>
+                {tr('物理手感预设', 'Physics Style Presets')}
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {PHYSICS_STYLE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onBatchParamsChange(preset.values)}
+                    className={`rounded-lg border py-1 text-[10px] font-semibold transition cursor-pointer ${
+                      Math.abs(params.physicsStrength - preset.values.physicsStrength) < 0.04 &&
+                      Math.abs(params.hairStiffness - preset.values.hairStiffness) < 0.04
+                        ? 'border-orange-500 bg-orange-600/15 text-orange-600 dark:text-orange-300'
+                        : subCardCls
+                    }`}
+                  >
+                    {isEn ? preset.labelEn : preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {[
               { key: 'physicsStrength' as const, label: tr('物理惯性强度', 'Physics Strength'), min: 0, max: 2, step: 0.05 },
               { key: 'hairStiffness' as const, label: tr('发丝回弹刚度', 'Hair Stiffness'), min: 0.4, max: 1.8, step: 0.05 },

@@ -15,7 +15,13 @@ export interface CameraTransform {
 
 export interface RenderOptions {
   showMesh: boolean;
+  showDeformers?: boolean;
+  explodedView?: boolean;
+  soloPartId?: string | null;
   highlightedPartId: string | null;
+  glueEnabled?: boolean;
+  clippingMasksEnabled?: boolean;
+  dynamicDrawOrder?: boolean;
   bangsShadow: boolean;
   eyeThroughBangs: boolean;
 }
@@ -189,21 +195,23 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+function smooth5(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * c * (c * (c * 6 - 15) + 10);
+}
+
 /**
- * If a part arrived as a full-canvas PNG (fullCanvas: true), automatically compute
- * its tight alpha bounding box (alpha >= 16) and crop it into an offscreen canvas so
- * 100% of mesh vertices hug actual painted pixels.
+ * Prepare texture source, compute tight alpha bounds if fullCanvas, and build a compact
+ * cell-occupancy alpha mask so ArtMesh triangles strictly hug painted pixels (Live2D ArtMesh pruning).
  */
 function prepareTextureSource(
   img: HTMLImageElement,
   part: RigPart,
   canvasW: number,
-  canvasH: number
-): { source: HTMLImageElement | HTMLCanvasElement; bounds: PixelBounds } {
-  if (!part.fullCanvas && part.bounds.w > 0 && part.bounds.h > 0) {
-    return { source: img, bounds: part.bounds };
-  }
-
+  canvasH: number,
+  cols: number,
+  rows: number
+): { source: HTMLImageElement | HTMLCanvasElement; bounds: PixelBounds; cellActive: Uint8Array | null } {
   const w = img.naturalWidth || canvasW;
   const h = img.naturalHeight || canvasH;
   const c = document.createElement('canvas');
@@ -211,54 +219,124 @@ function prepareTextureSource(
   c.height = h;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
-    return { source: img, bounds: { x: 0, y: 0, w: canvasW, h: canvasH } };
+    const fallbackBounds =
+      !part.fullCanvas && part.bounds.w > 0 && part.bounds.h > 0
+        ? part.bounds
+        : { x: 0, y: 0, w: canvasW, h: canvasH };
+    return { source: img, bounds: fallbackBounds, cellActive: null };
   }
   ctx.drawImage(img, 0, 0, w, h);
-  const d = ctx.getImageData(0, 0, w, h).data;
+  let d: Uint8ClampedArray;
+  try {
+    d = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    const fallbackBounds =
+      !part.fullCanvas && part.bounds.w > 0 && part.bounds.h > 0
+        ? part.bounds
+        : { x: 0, y: 0, w: canvasW, h: canvasH };
+    return { source: img, bounds: fallbackBounds, cellActive: null };
+  }
 
-  let minX = w;
-  let minY = h;
-  let maxX = -1;
-  let maxY = -1;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (d[(y * w + x) * 4 + 3] >= 16) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+  let source: HTMLImageElement | HTMLCanvasElement = img;
+  let bounds: PixelBounds = part.bounds;
+  let cropX0 = 0;
+  let cropY0 = 0;
+  let cropW = w;
+  let cropH = h;
+
+  if (part.fullCanvas || !(part.bounds.w > 0 && part.bounds.h > 0)) {
+    let minX = w;
+    let minY = h;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (d[(y * w + x) * 4 + 3] >= 16) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX >= minX && maxY >= minY) {
+      const pad = 4;
+      cropX0 = Math.max(0, minX - pad);
+      cropY0 = Math.max(0, minY - pad);
+      const x1 = Math.min(w - 1, maxX + pad);
+      const y1 = Math.min(h - 1, maxY + pad);
+      cropW = x1 - cropX0 + 1;
+      cropH = y1 - cropY0 + 1;
+
+      const crop = document.createElement('canvas');
+      crop.width = cropW;
+      crop.height = cropH;
+      const cctx = crop.getContext('2d')!;
+      cctx.drawImage(c, cropX0, cropY0, cropW, cropH, 0, 0, cropW, cropH);
+
+      const sx = canvasW / Math.max(1, w);
+      const sy = canvasH / Math.max(1, h);
+      source = crop;
+      bounds = {
+        x: cropX0 * sx,
+        y: cropY0 * sy,
+        w: cropW * sx,
+        h: cropH * sy,
+      };
+    } else {
+      bounds = { x: 0, y: 0, w: canvasW, h: canvasH };
+    }
+  }
+
+  // Compute alpha-aware ArtMesh occupancy per grid cell (with safe 1-cell border dilation)
+  const rawActive = new Uint8Array(cols * rows);
+  const stepX = Math.max(1, Math.floor(cropW / (cols * 4)));
+  const stepY = Math.max(1, Math.floor(cropH / (rows * 4)));
+  let activeCount = 0;
+  for (let r = 0; r < rows; r++) {
+    const py0 = cropY0 + Math.floor((r / rows) * cropH);
+    const py1 = Math.min(h - 1, cropY0 + Math.ceil(((r + 1) / rows) * cropH));
+    for (let col = 0; col < cols; col++) {
+      const px0 = cropX0 + Math.floor((col / cols) * cropW);
+      const px1 = Math.min(w - 1, cropX0 + Math.ceil(((col + 1) / cols) * cropW));
+      let hasPixel = false;
+      for (let py = py0; py <= py1 && !hasPixel; py += stepY) {
+        const rowOff = py * w;
+        for (let px = px0; px <= px1; px += stepX) {
+          if (d[(rowOff + px) * 4 + 3] >= 6) {
+            hasPixel = true;
+            break;
+          }
+        }
+      }
+      if (hasPixel) {
+        rawActive[r * cols + col] = 1;
+        activeCount++;
       }
     }
   }
-  if (maxX < minX || maxY < minY) {
-    return { source: img, bounds: { x: 0, y: 0, w: canvasW, h: canvasH } };
+
+  if (activeCount === 0) {
+    return { source, bounds, cellActive: null };
   }
 
-  const pad = 4;
-  const x0 = Math.max(0, minX - pad);
-  const y0 = Math.max(0, minY - pad);
-  const x1 = Math.min(w - 1, maxX + pad);
-  const y1 = Math.min(h - 1, maxY + pad);
-  const cw = x1 - x0 + 1;
-  const ch = y1 - y0 + 1;
+  // Dilate by 1 cell in 4-neighborhood so anti-aliased silhouettes and soft shadows never clip
+  const cellActive = new Uint8Array(cols * rows);
+  for (let r = 0; r < rows; r++) {
+    for (let col = 0; col < cols; col++) {
+      if (
+        rawActive[r * cols + col] ||
+        (col > 0 && rawActive[r * cols + col - 1]) ||
+        (col + 1 < cols && rawActive[r * cols + col + 1]) ||
+        (r > 0 && rawActive[(r - 1) * cols + col]) ||
+        (r + 1 < rows && rawActive[(r + 1) * cols + col])
+      ) {
+        cellActive[r * cols + col] = 1;
+      }
+    }
+  }
 
-  const crop = document.createElement('canvas');
-  crop.width = cw;
-  crop.height = ch;
-  const cctx = crop.getContext('2d')!;
-  cctx.drawImage(c, x0, y0, cw, ch, 0, 0, cw, ch);
-
-  const sx = canvasW / Math.max(1, w);
-  const sy = canvasH / Math.max(1, h);
-  return {
-    source: crop,
-    bounds: {
-      x: x0 * sx,
-      y: y0 * sy,
-      w: cw * sx,
-      h: ch * sy,
-    },
-  };
+  return { source, bounds, cellActive };
 }
 
 export class Live2DWebGL2Renderer {
@@ -281,6 +359,13 @@ export class Live2DWebGL2Renderer {
   private uWireColor: WebGLUniformLocation | null;
   private uMode: WebGLUniformLocation | null;
 
+  private deformerPosBuffer: WebGLBuffer | null = null;
+  private deformerUvBuffer: WebGLBuffer | null = null;
+  private deformerVerts = new Float32Array(2048);
+  private deformerUvs = new Float32Array(2048);
+  private explodeMix = 0;
+  private activeDynamicZIds: string[] = [];
+
   private partCache = new Map<string, LoadedPartGPU>();
   private loadingKeys = new Set<string>();
   private cachedPartsRef: RigPart[] | null = null;
@@ -301,6 +386,9 @@ export class Live2DWebGL2Renderer {
   } | null = null;
   private warpDx = new Float32Array(16);
   private warpDy = new Float32Array(16);
+  private headWarpDx = new Float32Array(16);
+  private headWarpDy = new Float32Array(16);
+  private headBoundsRef: PixelBounds | null = null;
   private disposed = false;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -346,6 +434,15 @@ export class Live2DWebGL2Renderer {
     this.uSparkleBoost = gl.getUniformLocation(prog, 'u_sparkleBoost');
     this.uWireColor = gl.getUniformLocation(prog, 'u_wireColor');
     this.uMode = gl.getUniformLocation(prog, 'u_mode');
+
+    this.deformerPosBuffer = gl.createBuffer();
+    this.deformerUvBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.deformerUvBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, this.deformerUvs, gl.STATIC_DRAW);
+  }
+
+  public getActiveDynamicZIds(): string[] {
+    return this.activeDynamicZIds;
   }
 
   public syncModel(model: AvatarModel): void {
@@ -390,7 +487,9 @@ export class Live2DWebGL2Renderer {
     canvasH: number
   ): LoadedPartGPU {
     const gl = this.gl;
-    const { source, bounds } = prepareTextureSource(img, part, canvasW, canvasH);
+    const cols = Math.max(2, Math.min(32, part.meshCols || 10));
+    const rows = Math.max(2, Math.min(32, part.meshRows || 10));
+    const { source, bounds, cellActive } = prepareTextureSource(img, part, canvasW, canvasH, cols, rows);
 
     const texture = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -402,8 +501,6 @@ export class Live2DWebGL2Renderer {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     gl.generateMipmap(gl.TEXTURE_2D);
 
-    const cols = Math.max(2, Math.min(32, part.meshCols || 10));
-    const rows = Math.max(2, Math.min(32, part.meshRows || 10));
     const numVerts = (cols + 1) * (rows + 1);
     const basePositions = new Float32Array(numVerts * 2);
     const deformedPositions = new Float32Array(numVerts * 2);
@@ -430,6 +527,7 @@ export class Live2DWebGL2Renderer {
     const wireIndices: number[] = [];
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
+        if (cellActive && !cellActive[r * cols + c]) continue;
         const tl = r * (cols + 1) + c;
         const tr = tl + 1;
         const bl = tl + (cols + 1);
@@ -501,6 +599,32 @@ export class Live2DWebGL2Renderer {
     return this.canvas.toDataURL('image/png');
   }
 
+  private getEffectiveZ(part: RigPart, params: RigParams, dynamicDrawOrder: boolean): { z: number; swapped: boolean } {
+    if (!dynamicDrawOrder) return { z: part.zIndex, swapped: false };
+    if (part.dynamicZ) {
+      const val = part.dynamicZ.param === 'angleY' ? params.angleY : params.angleX;
+      const hit =
+        part.dynamicZ.direction === 'gt' ? val > part.dynamicZ.threshold : val < part.dynamicZ.threshold;
+      return hit ? { z: part.zIndex + part.dynamicZ.zOffset, swapped: true } : { z: part.zIndex, swapped: false };
+    }
+
+    // Built-in Live2D anatomical Dynamic Draw Order:
+    // L = character's left (viewer's RIGHT), R = character's right (viewer's LEFT).
+    // When looking viewer-RIGHT (angleX > 11°), far-side viewer-RIGHT ear/side-hair (ear_l / hair_side_l)
+    // gracefully step behind head_base (Z35) while near-side (hair_side_r) stays in front!
+    const ax = params.angleX;
+    if (ax > 11) {
+      if (part.role === 'hair_side_l') return { z: 28, swapped: true };
+      if (part.role === 'ear_l') return { z: 16, swapped: true };
+      if (part.role === 'hair_side_r') return { z: part.zIndex + 2, swapped: true };
+    } else if (ax < -11) {
+      if (part.role === 'hair_side_r') return { z: 28, swapped: true };
+      if (part.role === 'ear_r') return { z: 16, swapped: true };
+      if (part.role === 'hair_side_l') return { z: part.zIndex + 2, swapped: true };
+    }
+    return { z: part.zIndex, swapped: false };
+  }
+
   public render(
     model: AvatarModel,
     params: RigParams,
@@ -516,6 +640,11 @@ export class Live2DWebGL2Renderer {
     if (vw === 0 || vh === 0) return;
 
     this.lastRenderSnapshot = { model, params, phys, camera, options };
+
+    // Smoothly animate Exploded View expansion/reassembly
+    const targetExplode = options.explodedView ? 1 : 0;
+    this.explodeMix += (targetExplode - this.explodeMix) * 0.16;
+    if (Math.abs(targetExplode - this.explodeMix) < 0.002) this.explodeMix = targetExplode;
 
     gl.viewport(0, 0, vw, vh);
     gl.clearStencil(0);
@@ -544,6 +673,10 @@ export class Live2DWebGL2Renderer {
     loadedByRole.clear();
     activeOrdered.length = 0;
 
+    const dynamicDrawOrder = options.dynamicDrawOrder ?? true;
+    const dynamicSwapped: string[] = [];
+    const effZMap = new Map<string, number>();
+
     for (let i = 0; i < this.cachedSortedParts.length; i++) {
       const part = this.cachedSortedParts[i];
       const gpu = this.partCache.get(`${part.id}::${part.imageUrl}`);
@@ -552,9 +685,17 @@ export class Live2DWebGL2Renderer {
       loadedById.set(part.id, gpu);
       loadedByRole.set(part.role, gpu);
       activeOrdered.push(gpu);
+      const ez = this.getEffectiveZ(part, params, dynamicDrawOrder);
+      effZMap.set(part.id, ez.z);
+      if (ez.swapped) dynamicSwapped.push(part.id);
     }
+    this.activeDynamicZIds = dynamicSwapped;
 
     if (activeOrdered.length === 0) return;
+
+    if (dynamicSwapped.length > 0) {
+      activeOrdered.sort((a, b) => (effZMap.get(a.meta.id) ?? a.meta.zIndex) - (effZMap.get(b.meta.id) ?? b.meta.zIndex));
+    }
 
     const nowSec = performance.now() * 0.001;
     const hasPoutLayer = loadedByRole.has('mouth_pout');
@@ -563,8 +704,16 @@ export class Live2DWebGL2Renderer {
     const hasClosedL = loadedByRole.has('eye_l_closed');
     const hasClosedR = loadedByRole.has('eye_r_closed');
     const hasArms = loadedByRole.has('arm_l') || loadedByRole.has('arm_r');
+    const glueEnabled = options.glueEnabled ?? true;
+    const clippingMasksEnabled = options.clippingMasksEnabled ?? true;
+    const soloPartId = options.soloPartId ?? null;
 
-    // Step 1: Deform visible meshes once & upload VBO ONCE per frame (eliminates redundant GPU uploads on stencil/shadow passes!)
+    // Pre-compute head_base 4x4 spherical Warp Deformer lattice so Glue seam welding & Deformer visualizer share it!
+    this.populateHeadWarp(W, params);
+    const headBaseGpu = loadedByRole.get('head_base');
+    this.headBoundsRef = headBaseGpu ? headBaseGpu.bounds : null;
+
+    // Step 1: Deform visible meshes once & upload VBO ONCE per frame
     const stateMap = this.stateMap;
     stateMap.clear();
 
@@ -575,14 +724,17 @@ export class Live2DWebGL2Renderer {
       hasClosedL,
       hasClosedR,
       hasArms,
+      glueEnabled,
+      explodeMix: this.explodeMix,
+      soloPartId,
     };
 
     for (let i = 0; i < activeOrdered.length; i++) {
       const gpu = activeOrdered[i];
-      if (!gpu.meta.visible) continue;
+      if (!gpu.meta.visible && soloPartId !== gpu.meta.id) continue;
       const st = this.deformPart(gpu, model.landmarks, W, H, params, phys, nowSec, deformFlags);
       stateMap.set(gpu.meta.id, st);
-      if (st.opacity > 0.004) {
+      if (st.opacity > 0.004 || soloPartId === gpu.meta.id) {
         gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vertexBuffer);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, gpu.deformedPositions);
       }
@@ -594,11 +746,14 @@ export class Live2DWebGL2Renderer {
     // Step 2: Render in z-order with 3-pass WebGL2 Stencil Buffer magic
     for (const gpu of activeOrdered) {
       const meta = gpu.meta;
-      if (!meta.visible) continue;
+      if (soloPartId && meta.id !== soloPartId) continue;
+      if (!soloPartId && !meta.visible) continue;
       const st = stateMap.get(meta.id);
-      if (!st || st.opacity <= 0.004) continue;
+      if (!st) continue;
+      const drawOpacity = soloPartId === meta.id ? Math.max(0.85, st.opacity) : st.opacity;
+      if (drawOpacity <= 0.004) continue;
 
-      if (meta.clipBy) {
+      if (meta.clipBy && clippingMasksEnabled && !soloPartId && this.explodeMix < 0.15) {
         const maskGpu = loadedById.get(meta.clipBy) || loadedByRole.get(meta.clipBy);
         const maskSt = maskGpu ? stateMap.get(maskGpu.meta.id) : null;
         if (maskGpu && maskGpu.meta.visible && maskSt && maskSt.opacity > 0.01) {
@@ -610,20 +765,23 @@ export class Live2DWebGL2Renderer {
           this.drawMesh(maskGpu, 1, 0, 0, st.cheekL, st.cheekR, 2);
 
           gl.colorMask(true, true, true, true);
-          gl.stencilFunc(gl.EQUAL, 1, 0xff);
+          gl.stencilFunc(meta.invertMask ? gl.NOTEQUAL : gl.EQUAL, 1, 0xff);
           gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
-          this.drawMesh(gpu, st.opacity, st.cheekBlush, st.sparkleBoost, st.cheekL, st.cheekR, 0);
+          this.drawMesh(gpu, drawOpacity, st.cheekBlush, st.sparkleBoost, st.cheekL, st.cheekR, 0);
           gl.disable(gl.STENCIL_TEST);
         } else {
-          this.drawMesh(gpu, st.opacity, st.cheekBlush, st.sparkleBoost, st.cheekL, st.cheekR, 0);
+          this.drawMesh(gpu, drawOpacity, st.cheekBlush, st.sparkleBoost, st.cheekL, st.cheekR, 0);
         }
       } else {
-        this.drawMesh(gpu, st.opacity, st.cheekBlush, st.sparkleBoost, st.cheekL, st.cheekR, 0);
+        this.drawMesh(gpu, drawOpacity, st.cheekBlush, st.sparkleBoost, st.cheekL, st.cheekR, 0);
       }
 
       // Pass A: Dynamic anime bangs cast shadow onto head_base (clipped strictly inside face skin!)
       if (
+        !soloPartId &&
+        this.explodeMix < 0.15 &&
         options.bangsShadow &&
+        clippingMasksEnabled &&
         meta.role === 'head_base' &&
         frontHairGpu &&
         frontHairGpu.meta.visible
@@ -656,7 +814,7 @@ export class Live2DWebGL2Renderer {
       }
 
       // Pass B: Classic anime "Eye Lashes & Brows Through Bangs" semi-transparent overlay
-      if (options.eyeThroughBangs && meta.role === 'front_hair') {
+      if (!soloPartId && this.explodeMix < 0.15 && options.eyeThroughBangs && clippingMasksEnabled && meta.role === 'front_hair') {
         gl.enable(gl.STENCIL_TEST);
         gl.clear(gl.STENCIL_BUFFER_BIT);
         gl.colorMask(false, false, false, false);
@@ -694,27 +852,175 @@ export class Live2DWebGL2Renderer {
       }
     }
 
-    // Step 3: Wireframe overlay & selected-part highlight
+    // Step 3: Wireframe ArtMesh overlay & selected-part highlight
     if (options.showMesh || options.highlightedPartId) {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       for (const gpu of activeOrdered) {
         const isHi = options.highlightedPartId === gpu.meta.id;
+        if (soloPartId && gpu.meta.id !== soloPartId) continue;
         if (!options.showMesh && !isHi) continue;
-        if (!gpu.meta.visible) continue;
+        if (!gpu.meta.visible && !soloPartId) continue;
         const st = stateMap.get(gpu.meta.id);
-        if (!st || st.opacity <= 0.04) continue;
+        if (!st || (st.opacity <= 0.04 && !soloPartId)) continue;
         if (isHi) {
-          gl.uniform4f(this.uWireColor, 0.96, 0.42, 0.14, 0.88);
+          gl.uniform4f(this.uWireColor, 0.96, 0.42, 0.14, 0.9);
         } else if (gpu.meta.group === 'face') {
-          gl.uniform4f(this.uWireColor, 0.22, 0.68, 0.98, 0.44);
+          gl.uniform4f(this.uWireColor, 0.16, 0.66, 0.98, 0.46);
         } else if (gpu.meta.group === 'hair') {
-          gl.uniform4f(this.uWireColor, 0.38, 0.48, 0.96, 0.36);
+          gl.uniform4f(this.uWireColor, 0.36, 0.48, 0.96, 0.38);
         } else {
-          gl.uniform4f(this.uWireColor, 0.16, 0.72, 0.56, 0.32);
+          gl.uniform4f(this.uWireColor, 0.14, 0.72, 0.54, 0.34);
         }
         this.drawMesh(gpu, 1, 0, 0, st.cheekL, st.cheekR, 1);
       }
     }
+
+    // Step 4: Live2D Warp Deformer (4x4 lattice) & Rotation Deformer (bone axes & pivot rings) overlay!
+    if (options.showDeformers) {
+      this.drawDeformerOverlay(model.landmarks, W, H, params, phys, headBaseGpu ?? null, glueEnabled);
+    }
+  }
+
+  private drawDeformerLines(verts: Float32Array, vertexCount: number, r: number, g: number, b: number, a: number): void {
+    if (vertexCount <= 0 || !this.deformerPosBuffer || !this.deformerUvBuffer) return;
+    const gl = this.gl;
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.deformerPosBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, verts.subarray(0, vertexCount * 2), gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.deformerUvBuffer);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
+
+    gl.uniform2f(this.uOffsetPx, 0, 0);
+    gl.uniform4f(this.uWireColor, r, g, b, a);
+    gl.uniform1i(this.uMode, 1);
+    gl.drawArrays(gl.LINES, 0, vertexCount);
+  }
+
+  private drawDeformerOverlay(
+    lm: AvatarLandmarks,
+    W: number,
+    H: number,
+    p: RigParams,
+    phys: PhysicsOutputs,
+    headGpu: LoadedPartGPU | null,
+    glueEnabled: boolean
+  ): void {
+    const scale = W / 864;
+    const verts = this.deformerVerts;
+    let ptr = 0;
+    const pushLine = (x1: number, y1: number, x2: number, y2: number) => {
+      if (ptr + 4 > verts.length) return;
+      verts[ptr++] = x1;
+      verts[ptr++] = y1;
+      verts[ptr++] = x2;
+      verts[ptr++] = y2;
+    };
+    const pushDiamond = (cx: number, cy: number, rad: number) => {
+      pushLine(cx, cy - rad, cx + rad, cy);
+      pushLine(cx + rad, cy, cx, cy + rad);
+      pushLine(cx, cy + rad, cx - rad, cy);
+      pushLine(cx - rad, cy, cx, cy - rad);
+    };
+    const pushRing = (cx: number, cy: number, rad: number) => {
+      const segs = 14;
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        pushLine(cx + Math.cos(a0) * rad, cy + Math.sin(a0) * rad, cx + Math.cos(a1) * rad, cy + Math.sin(a1) * rad);
+      }
+    };
+
+    // 1) Cyan 4x4 Face Warp Deformer Lattice (mirrors exact live deformed head_base grid!)
+    if (headGpu) {
+      const cols = headGpu.cols;
+      const rows = headGpu.rows;
+      const dp = headGpu.deformedPositions;
+      const sampleGrid = (gx: number, gy: number): [number, number] => {
+        const ci = Math.round((gx / 3) * cols);
+        const ri = Math.round((gy / 3) * rows);
+        const idx = (ri * (cols + 1) + ci) * 2;
+        return [dp[idx], dp[idx + 1]];
+      };
+      const pts: Array<[number, number]> = [];
+      for (let gy = 0; gy < 4; gy++) {
+        for (let gx = 0; gx < 4; gx++) {
+          pts.push(sampleGrid(gx, gy));
+        }
+      }
+      for (let gy = 0; gy < 4; gy++) {
+        for (let gx = 0; gx < 3; gx++) {
+          const [x1, y1] = pts[gy * 4 + gx];
+          const [x2, y2] = pts[gy * 4 + gx + 1];
+          pushLine(x1, y1, x2, y2);
+        }
+      }
+      for (let gx = 0; gx < 4; gx++) {
+        for (let gy = 0; gy < 3; gy++) {
+          const [x1, y1] = pts[gy * 4 + gx];
+          const [x2, y2] = pts[(gy + 1) * 4 + gx];
+          pushLine(x1, y1, x2, y2);
+        }
+      }
+      for (const [px, py] of pts) {
+        pushDiamond(px, py, 5.2 * scale);
+      }
+      this.drawDeformerLines(verts, ptr / 2, 0.06, 0.68, 0.96, 0.92);
+    }
+
+    // 2) Vibrant Orange Rotation Deformer Axes & Pivots (Spine -> Neck -> Head -> Crown)
+    ptr = 0;
+    const ax = p.angleX / 30;
+    const ay = p.angleY / 30;
+    const azRad = (p.angleZ * Math.PI) / 180;
+    const bodyX = p.bodyAngleX / 15;
+    const bodyY = p.bodyAngleY / 10;
+    const bodyZRad = (p.bodyAngleZ * Math.PI) / 180;
+    const breath = p.breath;
+    const spineX = lm.headPivot.x * W;
+    const spineY = H * 0.92;
+    const neckX = lm.neckPivot.x * W;
+    const neckY = lm.neckPivot.y * H;
+    const headPivotX = lm.headPivot.x * W;
+    const headPivotY = lm.headPivot.y * H;
+    const bounceY = phys.bounceOffsetY * H * 0.042;
+    const bounceSquash = 1 + phys.bounceOffsetY * 0.032;
+    const subtleFloatY = -clamp(p.bodyPosY ?? 0, -1, 1) * H * 0.015;
+    const postY = (y: number) => H * 0.95 + (y - H * 0.95) * bounceSquash + bounceY + subtleFloatY;
+
+    const twN = clamp((spineY - neckY) / Math.max(40, spineY - headPivotY), 0, 1.08);
+    const nx0 = neckX + bodyX * 16.5 * scale * twN;
+    const ny0 = neckY - bodyY * 9.5 * scale * twN - breath * 10.5 * scale * twN;
+    const nRot = bodyZRad * 0.54 * Math.min(1, 0.32 + 0.68 * twN);
+    const [dnx, dny] = rotate2D(spineX + (nx0 - spineX) * (1 - Math.abs(bodyX) * 0.048 * twN), ny0, spineX, spineY, nRot);
+    const [dhx, dhy] = rotate2D(
+      dnx + (headPivotX - neckX) + ax * 6.5 * scale,
+      dny + (headPivotY - neckY) * (1 + ay * 0.12),
+      dnx,
+      dny,
+      nRot + azRad * 0.3
+    );
+    const headLen = Math.max(90, (headPivotY - lm.headCenter.y * H) * 1.9);
+    const totalRot = nRot + azRad * 0.78;
+    const [topX, topY] = rotate2D(0, -headLen, 0, 0, totalRot);
+
+    pushLine(dnx, postY(dny), dhx, postY(dhy));
+    pushLine(dhx, postY(dhy), dhx + topX, postY(dhy + topY));
+    pushRing(dnx, postY(dny), 9 * scale);
+    pushRing(dhx, postY(dhy), 11 * scale);
+    pushDiamond(dhx + topX, postY(dhy + topY), 6 * scale);
+
+    // Glue indicator stitch across chin-neck junction when Glue is active
+    if (glueEnabled) {
+      const gw = 26 * scale;
+      pushLine(dhx - gw, postY(dhy + 6 * scale), dhx + gw, postY(dhy + 6 * scale));
+      pushLine(dnx - gw * 0.85, postY(dny), dnx + gw * 0.85, postY(dny));
+    }
+
+    this.drawDeformerLines(verts, ptr / 2, 0.98, 0.45, 0.12, 0.95);
   }
 
   private drawMesh(
@@ -758,6 +1064,69 @@ export class Live2DWebGL2Renderer {
     }
   }
 
+  /**
+   * Populate shared 4x4 Cubic Bezier Face Warp Deformer lattice (Live2D Warp Deformer + Bilinear Corner Synthesis).
+   * Inner facial columns (eyes/nose/mouth) displace further than outer jaw contours so sideways turns look spherical,
+   * and the ax*ay diagonal coupling term synthesizes natural 4-corner poses (UL/UR/DL/DR) without flat shearing!
+   */
+  private populateHeadWarp(W: number, p: RigParams): void {
+    const scale = W / 864;
+    const ax = p.angleX / 30;
+    const ay = p.angleY / 30;
+    const diag = ax * ay; // Bilinear 4-corner synthesis cross-term
+    const cheekPuff = clamp(p.cheekPuff, 0, 1);
+    const mouthOpenY = clamp(p.mouthOpenY, 0, 1);
+
+    this.headWarpDx.fill(0);
+    this.headWarpDy.fill(0);
+
+    const puffPx = cheekPuff * 13 * scale;
+    const jawDropPx = mouthOpenY * 6.5 * scale;
+    const centerYawPx = ax * 10.2 * scale; // Center facial zone moves more than contour ("目と口ほど大きく")
+    const edgeYawPx = ax * 3.4 * scale;
+    const farCompressL = Math.max(0, -ax) * 5.2 * scale; // Viewer-left cheek compresses when looking left
+    const farCompressR = Math.max(0, ax) * 5.2 * scale; // Viewer-right cheek compresses when looking right
+    const pitchLiftPx = -ay * 5.5 * scale;
+
+    // Row 0 (forehead / crown): stays locked near top, gentle spherical tilt & diagonal twist
+    this.headWarpDx[0] = edgeYawPx * 0.45 + farCompressL * 0.35 - diag * 2.4 * scale;
+    this.headWarpDx[1] = centerYawPx * 0.42 - diag * 1.4 * scale;
+    this.headWarpDx[2] = centerYawPx * 0.42 - diag * 1.4 * scale;
+    this.headWarpDx[3] = edgeYawPx * 0.45 - farCompressR * 0.35 - diag * 2.4 * scale;
+    this.headWarpDy[0] = pitchLiftPx * 0.25 + diag * 2.6 * scale;
+    this.headWarpDy[1] = pitchLiftPx * 0.65;
+    this.headWarpDy[2] = pitchLiftPx * 0.65;
+    this.headWarpDy[3] = pitchLiftPx * 0.25 - diag * 2.6 * scale;
+
+    // Row 1 (eyes & temples): strongest 3D spherical center displacement!
+    this.headWarpDx[4] = edgeYawPx * 0.65 + farCompressL * 0.75;
+    this.headWarpDx[5] = centerYawPx * 1.08;
+    this.headWarpDx[6] = centerYawPx * 1.08;
+    this.headWarpDx[7] = edgeYawPx * 0.65 - farCompressR * 0.75;
+    this.headWarpDy[4] = pitchLiftPx * 0.35 + diag * 3.4 * scale;
+    this.headWarpDy[5] = pitchLiftPx * 0.92 + diag * 0.8 * scale;
+    this.headWarpDy[6] = pitchLiftPx * 0.92 - diag * 0.8 * scale;
+    this.headWarpDy[7] = pitchLiftPx * 0.35 - diag * 3.4 * scale;
+
+    // Row 2 (cheeks & mouth): volumetric cheek wrap + cheek puff + diagonal corner coupling
+    this.headWarpDx[8] = -puffPx + edgeYawPx * 0.78 + farCompressL * 0.85 + diag * 1.6 * scale;
+    this.headWarpDx[9] = -puffPx * 0.3 + centerYawPx * 1.12;
+    this.headWarpDx[10] = puffPx * 0.3 + centerYawPx * 1.12;
+    this.headWarpDx[11] = puffPx + edgeYawPx * 0.78 - farCompressR * 0.85 + diag * 1.6 * scale;
+    this.headWarpDy[8] = cheekPuff * 2.5 * scale + pitchLiftPx * 0.25 + diag * 2.2 * scale;
+    this.headWarpDy[9] = pitchLiftPx * 0.65;
+    this.headWarpDy[10] = pitchLiftPx * 0.65;
+    this.headWarpDy[11] = cheekPuff * 2.5 * scale + pitchLiftPx * 0.25 - diag * 2.2 * scale;
+
+    // Row 3 (chin & jaw): tapers cleanly to stay anchored over neck plug
+    this.headWarpDx[12] = -puffPx * 0.4 + edgeYawPx * 0.32 + farCompressL * 0.4 + diag * 1.8 * scale;
+    this.headWarpDx[13] = centerYawPx * 0.34 + diag * 1.1 * scale;
+    this.headWarpDx[14] = centerYawPx * 0.34 + diag * 1.1 * scale;
+    this.headWarpDx[15] = puffPx * 0.4 + edgeYawPx * 0.32 - farCompressR * 0.4 + diag * 1.8 * scale;
+    this.headWarpDy[13] = jawDropPx + pitchLiftPx * 0.2;
+    this.headWarpDy[14] = jawDropPx + pitchLiftPx * 0.2;
+  }
+
   private deformPart(
     gpu: LoadedPartGPU,
     lm: AvatarLandmarks,
@@ -773,6 +1142,9 @@ export class Live2DWebGL2Renderer {
       hasClosedL: boolean;
       hasClosedR: boolean;
       hasArms: boolean;
+      glueEnabled: boolean;
+      explodeMix: number;
+      soloPartId: string | null;
     }
   ): {
     opacity: number;
@@ -789,6 +1161,7 @@ export class Live2DWebGL2Renderer {
 
     const ax = p.angleX / 30;
     const ay = p.angleY / 30;
+    const diag = ax * ay;
     const azRad = (p.angleZ * Math.PI) / 180;
     const bodyX = p.bodyAngleX / 15;
     const bodyY = p.bodyAngleY / 10;
@@ -803,7 +1176,9 @@ export class Live2DWebGL2Renderer {
     const neckY = lm.neckPivot.y * H;
     const headPivotX = lm.headPivot.x * W;
     const headPivotY = lm.headPivot.y * H;
+    const headCenterY = lm.headCenter.y * H;
     const faceRxPx = Math.max(40, lm.faceRadius.rx * W);
+    const faceRyPx = Math.max(40, lm.faceRadius.ry * H);
 
     const torsoWeightFn = (py: number) => clamp((spineY - py) / Math.max(40, spineY - headPivotY), 0, 1.08);
 
@@ -832,7 +1207,7 @@ export class Live2DWebGL2Renderer {
     );
     const totalHeadRot = neckBodyRot + azRad * 0.78;
 
-    // 2.5D Head Projection transform with depth parallax & subtle spherical perspective curvature
+    // 2.5D Spherical Head Projection + Bilinear 4-Corner Synthesis (ax * ay coupling)
     const transformHeadPoint = (
       x: number,
       y: number,
@@ -840,33 +1215,50 @@ export class Live2DWebGL2Renderer {
       depthY: number,
       foreshorten = 0.055
     ): [number, number] => {
-      let lx = x - headPivotX + ax * 15.5 * scale * depthX;
-      let ly = y - headPivotY - ay * 11.2 * scale * depthY;
-      const fx = 1 - Math.abs(ax) * foreshorten;
-      const curveY = -Math.pow(lx / Math.max(80, faceRxPx * 1.15), 2) * ay * 2.4 * scale * depthX;
-      lx *= fx;
-      ly += curveY;
+      const rawLx = x - headPivotX;
+      const rawLy = y - headCenterY;
+      // Near-side expands slightly while far-side compresses on a true 3D sphere
+      const sideSign = rawLx * ax;
+      const asymScale = sideSign > 0 ? 1 - Math.abs(ax) * foreshorten * 1.45 : 1 - Math.abs(ax) * foreshorten * 0.55;
+      let lx = rawLx * asymScale + ax * 16.2 * scale * depthX;
+      let ly = y - headPivotY - ay * 11.6 * scale * depthY;
+      // Spherical cheek curvature + diagonal 4-corner cross-coupling (UL / UR / DL / DR)
+      const nx = clamp(rawLx / Math.max(80, faceRxPx * 1.25), -1.6, 1.6);
+      const ny = clamp(rawLy / Math.max(80, faceRyPx * 1.25), -1.6, 1.6);
+      const curveY = -nx * nx * ay * 2.8 * scale * depthX;
+      const diagX = diag * ny * 3.4 * scale * depthX;
+      const diagY = -diag * nx * 3.1 * scale * depthY;
+      lx += diagX;
+      ly += curveY + diagY;
       const [rx, ry] = rotate2D(lx, ly, 0, 0, totalHeadRot);
       return [deformedHeadX + rx, deformedHeadY + ry];
     };
 
-    // Smooth neck spline blend (upper body follows neck without tearing jaw or stretching chest!)
+    // Boundary Seam Glue: smooth C2 quintic neck-to-jawline weld when glueEnabled is true;
+    // unblended rigid transform when Glue is toggled OFF (matches Live2D Glue A/B behavior!).
     const transformNeckPoint = (x: number, y: number): [number, number] => {
-      const neckZoneBottom = neckY + (neckY - headPivotY) * 0.55;
-      const t = clamp((neckZoneBottom - y) / Math.max(24, neckZoneBottom - headPivotY), 0, 1.35);
+      if (!flags.glueEnabled) {
+        return transformBodyPoint(x, y, 1, true);
+      }
+      const neckZoneBottom = neckY + (neckY - headPivotY) * 0.58;
+      const t = clamp((neckZoneBottom - y) / Math.max(24, neckZoneBottom - headPivotY), 0, 1.38);
       if (t <= 1e-4) return transformBodyPoint(x, y, 1, true);
       const t01 = Math.min(1, t);
-      const smooth = t01 * t01 * (3 - 2 * t01);
+      const smooth = smooth5(t01);
       const over = Math.max(0, t - 1);
       let lx = x - neckX;
       let ly = y - neckY;
       lx *= 1 - over * (0.14 + Math.abs(ax) * 0.16);
       ly *= 1 + ay * 0.12 * t01;
       lx += headShiftX * smooth;
-      const rot = neckHeadRot * smooth + azRad * 0.34 * over;
+      const rot = neckHeadRot * smooth + azRad * 0.36 * over;
       const [rx, ry] = rotate2D(lx, ly, 0, 0, rot);
       const [bx, by] = rotate2D(rx, ry, 0, 0, neckBodyRot);
-      return [deformedNeckX + bx, deformedNeckY + by];
+      const gluedNeckX = deformedNeckX + bx;
+      const gluedNeckY = deformedNeckY + by;
+      // Blend smoothly with transformBodyPoint across the lower collar boundary so collar never kinks
+      const [bodyPx, bodyPy] = transformBodyPoint(x, y, 1, true);
+      return [bodyPx + (gluedNeckX - bodyPx) * smooth, bodyPy + (gluedNeckY - bodyPy) * smooth];
     };
 
     // Eye & Mouth crossfade states
@@ -969,31 +1361,14 @@ export class Live2DWebGL2Renderer {
       clamp((lm.cheekR.y * H - B.y) / Math.max(1, B.h), 0.05, 0.95),
     ];
 
-    if (opacity <= 0.004) {
+    if (opacity <= 0.004 && flags.soloPartId !== gpu.meta.id) {
       return { opacity: 0, cheekBlush, sparkleBoost, cheekL, cheekR };
     }
 
     // Populate 4x4 Cubic Bezier control grid for volumetric warping
     if (role === 'head_base') {
-      this.warpDx.fill(0);
-      this.warpDy.fill(0);
-      const puffPx = cheekPuff * 13 * scale;
-      const jawDropPx = mouthOpenY * 6.5 * scale;
-      const yawCurvePx = ax * 6.8 * scale;
-      // Row 2 (cheeks)
-      this.warpDx[8] = -puffPx + yawCurvePx * 0.65;
-      this.warpDx[9] = -puffPx * 0.3 + yawCurvePx;
-      this.warpDx[10] = puffPx * 0.3 + yawCurvePx;
-      this.warpDx[11] = puffPx + yawCurvePx * 0.65;
-      this.warpDy[8] = cheekPuff * 2.5 * scale;
-      this.warpDy[11] = cheekPuff * 2.5 * scale;
-      // Row 3 (chin & jaw drop)
-      this.warpDx[12] = -puffPx * 0.4 + yawCurvePx * 0.22;
-      this.warpDx[13] = yawCurvePx * 0.18;
-      this.warpDx[14] = yawCurvePx * 0.18;
-      this.warpDx[15] = puffPx * 0.4 + yawCurvePx * 0.22;
-      this.warpDy[13] = jawDropPx;
-      this.warpDy[14] = jawDropPx;
+      this.warpDx.set(this.headWarpDx);
+      this.warpDy.set(this.headWarpDy);
     } else if (role === 'back_hair') {
       this.warpDx.fill(0);
       this.warpDy.fill(0);
@@ -1025,15 +1400,104 @@ export class Live2DWebGL2Renderer {
     const bustRx = Math.max(40, lm.bustCenter.w * W * 0.65);
     const bustRy = Math.max(40, lm.bustCenter.h * H * 0.65);
 
-    const neckZoneBottom = neckY + (neckY - headPivotY) * 0.55;
+    const neckZoneBottom = neckY + (neckY - headPivotY) * 0.58;
 
-    // Optional user fine-tune micro-adjustment (Hair Fit Adjuster: X/Y px offset + pivot-anchored scale)
-    const adjOx = (gpu.meta.offsetX ?? 0) * scale;
-    const adjOy = (gpu.meta.offsetY ?? 0) * scale;
-    const adjScale = gpu.meta.scale ?? 1;
+    // Multi-angle Keyform Calibration + Automatic 4-Corner Bilinear Synthesis (#07 & #08)
+    let kfOx = 0;
+    let kfOy = 0;
+    let kfScaleDelta = 0;
+    const kf = gpu.meta.keyformOffsets;
+    if (kf) {
+      const wL = clamp(-ax, 0, 1);
+      const wR = clamp(ax, 0, 1);
+      const wU = clamp(ay, 0, 1);
+      const wD = clamp(-ay, 0, 1);
+      // Automatic bilinear 4-corner synthesis boost when diagonal (both X and Y active)
+      const cornerFactor = 1 + 0.12 * (wL + wR) * (wU + wD);
+      if (kf.left && wL > 0.001) {
+        kfOx += (kf.left.offsetX ?? 0) * wL * cornerFactor;
+        kfOy += (kf.left.offsetY ?? 0) * wL * cornerFactor;
+        kfScaleDelta += ((kf.left.scale ?? 1) - 1) * wL;
+      }
+      if (kf.right && wR > 0.001) {
+        kfOx += (kf.right.offsetX ?? 0) * wR * cornerFactor;
+        kfOy += (kf.right.offsetY ?? 0) * wR * cornerFactor;
+        kfScaleDelta += ((kf.right.scale ?? 1) - 1) * wR;
+      }
+      if (kf.up && wU > 0.001) {
+        kfOx += (kf.up.offsetX ?? 0) * wU * cornerFactor;
+        kfOy += (kf.up.offsetY ?? 0) * wU * cornerFactor;
+        kfScaleDelta += ((kf.up.scale ?? 1) - 1) * wU;
+      }
+      if (kf.down && wD > 0.001) {
+        kfOx += (kf.down.offsetX ?? 0) * wD * cornerFactor;
+        kfOy += (kf.down.offsetY ?? 0) * wD * cornerFactor;
+        kfScaleDelta += ((kf.down.scale ?? 1) - 1) * wD;
+      }
+    }
+
+    // Optional user fine-tune micro-adjustment (center base + live interpolated keyform calibration!)
+    const adjOx = ((gpu.meta.offsetX ?? 0) + kfOx) * scale;
+    const adjOy = ((gpu.meta.offsetY ?? 0) + kfOy) * scale;
+    const adjScale = clamp((gpu.meta.scale ?? 1) + kfScaleDelta, 0.72, 1.32);
     const adjPivX = gpu.meta.pivot.x * W;
     const adjPivY = gpu.meta.pivot.y * H;
     const hasPartAdj = Math.abs(adjOx) > 0.001 || Math.abs(adjOy) > 0.001 || Math.abs(adjScale - 1) > 0.0005;
+
+    // Exploded Layer View radial separation vector (#01 素材分け live exploded preview!)
+    let explodeDx = 0;
+    let explodeDy = 0;
+    if (flags.explodeMix > 0.002) {
+      const em = flags.explodeMix * scale;
+      if (role === 'front_hair') {
+        explodeDy = -64 * em;
+      } else if (role === 'ahoge') {
+        explodeDy = -98 * em;
+      } else if (role === 'twin_tail_r') {
+        explodeDx = -72 * em;
+        explodeDy = -18 * em;
+      } else if (role === 'twin_tail_l') {
+        explodeDx = 72 * em;
+        explodeDy = -18 * em;
+      } else if (role === 'hair_side_r') {
+        explodeDx = -48 * em;
+        explodeDy = -10 * em;
+      } else if (role === 'hair_side_l') {
+        explodeDx = 48 * em;
+        explodeDy = -10 * em;
+      } else if (role === 'ear_r') {
+        explodeDx = -36 * em;
+      } else if (role === 'ear_l') {
+        explodeDx = 36 * em;
+      } else if (role === 'arm_r') {
+        explodeDx = -58 * em;
+        explodeDy = 36 * em;
+      } else if (role === 'arm_l') {
+        explodeDx = 58 * em;
+        explodeDy = 36 * em;
+      } else if (role === 'body' || role === 'neck_shadow') {
+        explodeDy = 56 * em;
+      } else if (role.startsWith('eye_r_') || role === 'brow_r') {
+        explodeDx = -22 * em;
+        explodeDy = -16 * em;
+      } else if (role.startsWith('eye_l_') || role === 'brow_l') {
+        explodeDx = 22 * em;
+        explodeDy = -16 * em;
+      } else if (role.startsWith('mouth_')) {
+        explodeDy = 14 * em;
+      } else if (role === 'back_hair') {
+        explodeDy = -36 * em;
+      }
+    }
+
+    // Helper: sample head_base 4x4 Warp displacement at any world coordinate for seamless Glue seam welding!
+    const sampleHeadGlueWarp = (px: number, py: number): [number, number] => {
+      if (!flags.glueEnabled || !this.headBoundsRef) return [0, 0];
+      const hb = this.headBoundsRef;
+      const hu = clamp((px - hb.x) / Math.max(1, hb.w), 0, 1);
+      const hv = clamp((py - hb.y) / Math.max(1, hb.h), 0, 1);
+      return evalBezier4x4(hu, hv, this.headWarpDx, this.headWarpDy);
+    };
 
     for (let i = 0; i < base.length; i += 2) {
       let bx = base[i];
@@ -1111,6 +1575,19 @@ export class Live2DWebGL2Renderer {
         const [rx, ry] = rotate2D(x - pivX, y - pivY, 0, 0, shoulderBodyRot);
         x = deformedShoulderX + rx;
         y = deformedShoulderY + ry;
+        // Boundary Seam Glue: weld upper raglan shoulder band smoothly onto torso surface
+        if (flags.glueEnabled && v < 0.18) {
+          const gw = 1 - smooth5(v / 0.18);
+          const chestBandV = Math.sin(clamp((by - neckZoneBottom) / (H * 0.26), 0, 1) * Math.PI);
+          const [tx, ty] = transformBodyPoint(
+            bx + (isL ? 1 : -1) * chestBandV * breath * 3.1 * scale,
+            by - chestBandV * breath * 2.4 * scale,
+            1,
+            true
+          );
+          x = x + (tx - x) * gw * 0.65;
+          y = y + (ty - y) * gw * 0.65;
+        }
       } else if (role === 'neck_shadow') {
         [x, y] = transformNeckPoint(x + ax * 4.8 * scale, y - ay * 4.8 * scale);
       } else if (role === 'back_hair') {
@@ -1135,25 +1612,48 @@ export class Live2DWebGL2Renderer {
         x += (s1 * 22 * midCurve + s2 * 44 * tipCurve) * scale + windFlutter + (isL ? 1 : -1) * breath * 4.8 * scale * tipCurve;
         y -= Math.abs(s2) * 8.5 * scale * tipCurve;
         [x, y] = rotate2D(x, y, pivX, pivY, s1 * 0.13 * rootPin);
+        // Boundary Seam Glue: weld ribbon tie knot directly to the deformed head_base skull warp!
+        if (flags.glueEnabled && v < 0.24) {
+          const gw = 1 - smooth5(v / 0.24);
+          const [gwx, gwy] = sampleHeadGlueWarp(pivX, pivY);
+          x += gwx * gw * 0.85;
+          y += gwy * gw * 0.85;
+        }
         // Ribbon knot stays locked at exact skull-crown depth (+0.40, +0.36) matching front_hair crown,
         // then smoothly drapes behind shoulders (-0.36, -0.22) down the hanging tail!
         const tailNorm = clamp((v - 0.14) / 0.28, 0, 1);
         const tailBlend = tailNorm * tailNorm * (3 - 2 * tailNorm);
-        const tailDepthX = 0.40 * (1 - tailBlend) + -0.36 * tailBlend;
-        const tailDepthY = 0.36 * (1 - tailBlend) + -0.22 * tailBlend;
+        const tailDepthX = (flags.glueEnabled ? 0.40 : 0.12) * (1 - tailBlend) + -0.36 * tailBlend;
+        const tailDepthY = (flags.glueEnabled ? 0.36 : 0.10) * (1 - tailBlend) + -0.22 * tailBlend;
         [x, y] = transformHeadPoint(x, y, tailDepthX, tailDepthY, 0.048);
       } else if (role === 'ear_l' || role === 'ear_r') {
-        const side = role === 'ear_l' ? 1 : -1;
-        const pivX = gpu.meta.pivot.x * W;
-        // Reverse parallax + near/far ear foreshortening!
-        x = pivX + (x - pivX) * Math.max(0.58, 1 + ax * side * 0.24);
-        [x, y] = transformHeadPoint(x, y, -0.32, -0.18, 0.04);
+        const isL = role === 'ear_l'; // ear_l = viewer's RIGHT (+1), ear_r = viewer's LEFT (-1)
+        const side = isL ? 1 : -1;
+        // Anchor horizontal foreshortening directly on the INNER cheek-attachment edge so the ear NEVER separates!
+        const anchorX = isL ? B.x : B.x + B.w;
+        const attachT = isL ? 1 - u : u; // 1 at cheek attachment edge, 0 at outer ear tip
+        const isNearEar = ax * side < 0;
+        const earScaleX = clamp(1 - ax * side * 0.28, 0.56, 1.06);
+        x = anchorX + (x - anchorX) * earScaleX;
+        // Tuck near ear firmly behind head_base cheek contour (zIndex 28 < head_base 35 -> ZERO overlap, ZERO white gap!)
+        const cheekTuck = -side * Math.abs(ax) * (isNearEar ? 9.5 : 5.2) * scale;
+        const [gwx, gwy] = sampleHeadGlueWarp(bx, by);
+        const glueW = flags.glueEnabled ? 0.65 + 0.35 * attachT : 0;
+        x += cheekTuck + gwx * glueW;
+        y += gwy * glueW;
+        // Match head_base cheek depth (+0.42) on the inner seam so EVERY model (painterly & cel) stays 100% sealed at ±30°!
+        const outerDepthX = flags.glueEnabled ? (isNearEar ? 0.34 : 0.16) : -0.18;
+        const earDepthX = outerDepthX + (0.42 - outerDepthX) * attachT;
+        const earDepthY = 0.28 + 0.08 * attachT;
+        [x, y] = transformHeadPoint(x, y, earDepthX, earDepthY, 0.055);
       } else if (role === 'head_base') {
         const [wx, wy] = evalBezier4x4(u, v, this.warpDx, this.warpDy);
         x += wx;
         y += wy;
-        // Taper chin depth slightly so jawline stays locked over neck plug
-        const depthTaper = 1 - Math.pow(Math.max(0, (v - 0.58) / 0.42), 1.5) * 0.65;
+        // Taper chin depth slightly so jawline stays locked over neck plug (strengthened by Glue)
+        const depthTaper = flags.glueEnabled
+          ? 1 - Math.pow(Math.max(0, (v - 0.56) / 0.44), 1.45) * 0.68
+          : 1;
         [x, y] = transformHeadPoint(x, y, 0.42 * depthTaper, 0.36 * depthTaper, 0.055);
       } else if (role === 'nose') {
         // Highest positive foreground parallax for crisp 2.5D head turn
@@ -1171,8 +1671,8 @@ export class Live2DWebGL2Renderer {
           const arch = evalBezier1D(u, 0, 1, 1, 0);
           y -= smileVal * 4.5 * scale * arch * ((v - 0.5) / 0.5);
         }
-        const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.11);
+        const side = isL ? 1 : -1; // Far eye (ax * side > 0) foreshortens horizontally on 3D turn!
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.11);
         [x, y] = transformHeadPoint(x, y, 0.72, 0.68, 0.05);
       } else if (role === 'eye_l_iris' || role === 'eye_r_iris') {
         const isL = role === 'eye_l_iris';
@@ -1193,7 +1693,7 @@ export class Live2DWebGL2Renderer {
           y = blinkCy + (y - blinkCy) * (0.08 + 0.92 * Math.min(1, openVal));
         }
         const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.09);
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.09);
         [x, y] = transformHeadPoint(x, y, 0.74, 0.69, 0.05);
       } else if (role === 'eye_l_highlight_main' || role === 'eye_r_highlight_main') {
         const isL = role === 'eye_l_highlight_main';
@@ -1208,7 +1708,7 @@ export class Live2DWebGL2Renderer {
         x = cx + (x - cx) * sx + gx;
         y = cy + (y - cy) * sy + gy;
         const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.09);
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.09);
         [x, y] = transformHeadPoint(x, y, 0.76, 0.7, 0.05);
       } else if (role === 'eye_l_highlight_sub' || role === 'eye_r_highlight_sub') {
         const isL = role === 'eye_l_highlight_sub';
@@ -1216,7 +1716,7 @@ export class Live2DWebGL2Renderer {
         x += p.eyeBallX * Math.max(6.5, B.w * 0.18) - phys.eyeJellyX * 2.1 * scale;
         y += -p.eyeBallY * Math.max(4.8, B.h * 0.13) + phys.eyeJellyY * 2.5 * scale;
         const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.09);
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.09);
         [x, y] = transformHeadPoint(x, y, 0.75, 0.7, 0.05);
       } else if (role === 'eye_l_lashes_upper' || role === 'eye_r_lashes_upper') {
         const isL = role === 'eye_l_lashes_upper';
@@ -1238,7 +1738,7 @@ export class Live2DWebGL2Renderer {
         y += phys.lashWiggle * 2.8 * scale * outerTip;
         x += phys.lashWiggle * 1.0 * scale * outerTip * (isL ? 1 : -1);
         const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.1);
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.1);
         [x, y] = transformHeadPoint(x, y, 0.73, 0.69, 0.05);
       } else if (role === 'eye_l_lashes_lower' || role === 'eye_r_lashes_lower') {
         const isL = role === 'eye_l_lashes_lower';
@@ -1249,7 +1749,7 @@ export class Live2DWebGL2Renderer {
         // and ONLY curve gently upward when smiling (never moves down or up with upper lid)!
         y -= smileVal * 4.2 * scale * arch;
         const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.1);
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.1);
         [x, y] = transformHeadPoint(x, y, 0.72, 0.68, 0.05);
       } else if (role === 'eye_l_crease' || role === 'eye_r_crease') {
         const isL = role === 'eye_l_crease';
@@ -1259,7 +1759,7 @@ export class Live2DWebGL2Renderer {
         const arch = evalBezier1D(u, 0.45, 1.05, 1.05, 0.45);
         y += Math.max(0, 1 - openVal) * 10.5 * scale * arch - Math.max(0, openVal - 1) * 8.5 * scale * arch - smileVal * 1.8 * scale * arch;
         const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.1);
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.1);
         [x, y] = transformHeadPoint(x, y, 0.74, 0.7, 0.05);
       } else if (role === 'eye_l_closed' || role === 'eye_r_closed') {
         const isL = role === 'eye_l_closed';
@@ -1269,7 +1769,7 @@ export class Live2DWebGL2Renderer {
         // Align neutral closed lash right on the 68% stationary lower-lid meeting line, lifting into "^ ^" arc on smile!
         y += (1.38 - smileVal * 1.48) * 9.5 * scale * arch;
         const side = isL ? 1 : -1;
-        x = cx + (x - cx) * (1 - Math.max(0, -ax * side) * 0.1);
+        x = cx + (x - cx) * (1 - Math.max(0, ax * side) * 0.1);
         [x, y] = transformHeadPoint(x, y, 0.73, 0.69, 0.05);
       } else if (role === 'brow_l' || role === 'brow_r') {
         const isL = role === 'brow_l';
@@ -1334,6 +1834,12 @@ export class Live2DWebGL2Renderer {
         x += (phys.hairSide1 * 16 * midCurve + phys.hairSide2 * 32 * tipCurve) * scale * asym;
         y -= Math.abs(phys.hairSide2) * 6.2 * scale * tipCurve;
         [x, y] = rotate2D(x, y, pivX, pivY, phys.hairSide1 * 0.075 * rootPin);
+        if (flags.glueEnabled && v < 0.22) {
+          const gw = 1 - smooth5(v / 0.22);
+          const [gwx, gwy] = sampleHeadGlueWarp(bx, by);
+          x += gwx * gw * 0.65;
+          y += gwy * gw * 0.65;
+        }
         const depthT = clamp((v - 0.1) / 0.55, 0, 1);
         const sideDepthX = 0.44 + depthT * (0.34 + ax * (isL ? 1 : -1) * 0.12);
         const sideDepthY = 0.38 + depthT * 0.38;
@@ -1342,6 +1848,10 @@ export class Live2DWebGL2Renderer {
         const bend = Math.pow(Math.max(0, (v - 0.2) / 0.8), 1.65);
         x += phys.hairFront * 16 * scale * bend;
         y -= Math.abs(phys.hairFront) * 3.0 * scale * bend;
+        // Subtle spherical 4x4 wrap inherited from head warp so bangs curve organically on 3D diagonal turns
+        const [hwx, hwy] = sampleHeadGlueWarp(bx, by);
+        x += hwx * 0.28;
+        y += hwy * 0.22;
         // Top crown hugs skull depth (+0.40, +0.36) so it NEVER separates from twin-tails or ears;
         // front bang tips smoothly project forward (+0.84, +0.78) for lush 2.5D parallax!
         const bangNorm = clamp((v - 0.22) / 0.55, 0, 1);
@@ -1370,8 +1880,9 @@ export class Live2DWebGL2Renderer {
         }
       }
 
-      // Global click bounce elastic hop + subtle vertical body float (idle breathing & webcam mocap Y)
-      y = H * 0.95 + (y - H * 0.95) * bounceSquash + bounceY + subtleFloatY;
+      // Global click bounce elastic hop + subtle vertical body float + optional Exploded View offset
+      y = H * 0.95 + (y - H * 0.95) * bounceSquash + bounceY + subtleFloatY + explodeDy;
+      x += explodeDx;
 
       out[i] = x;
       out[i + 1] = y;
@@ -1386,6 +1897,8 @@ export class Live2DWebGL2Renderer {
       this.disposePart(gpu);
     }
     this.partCache.clear();
+    if (this.deformerPosBuffer) this.gl.deleteBuffer(this.deformerPosBuffer);
+    if (this.deformerUvBuffer) this.gl.deleteBuffer(this.deformerUvBuffer);
     this.gl.deleteProgram(this.program);
   }
 }

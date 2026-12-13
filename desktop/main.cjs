@@ -8,6 +8,7 @@ const {
   screen,
   session,
   shell,
+  systemPreferences,
   Tray,
 } = require('electron');
 const path = require('node:path');
@@ -25,6 +26,7 @@ if (process.platform === 'linux') {
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
 const HOTKEY_LABEL = isMac ? '⌘⇧L' : 'Ctrl+Shift+L';
+const SWAP_HOTKEY_LABEL = isMac ? '⌘⇧S' : 'Ctrl+Shift+S';
 
 const MIME_MAP = {
   '.html': 'text/html; charset=utf-8',
@@ -45,8 +47,57 @@ let mainWin = null;
 let tray = null;
 let clickThrough = false;
 let cursorTimer = null;
+let swapAnimTimer = null;
 let staticServer = null;
 let studioOrigin = 'http://localhost:5173';
+
+function stopSwapAnimation() {
+  if (swapAnimTimer) {
+    clearInterval(swapAnimTimer);
+    swapAnimTimer = null;
+  }
+}
+
+/**
+ * Smoothly glide the floating Desktop Pet between the LEFT and RIGHT edges of its current monitor
+ * so it never blocks bottom-right OK/Confirm/Send buttons in other apps!
+ */
+function swapDesktopSide() {
+  if (!mainWin || mainWin.isDestroyed()) return;
+  stopSwapAnimation();
+  const b = mainWin.getBounds();
+  const area = screen.getDisplayMatching(b).workArea;
+  const centerX = b.x + b.width * 0.5;
+  const areaCenterX = area.x + area.width * 0.5;
+  const onRightHalf = centerX >= areaCenterX;
+  const edgeMargin = 18;
+  const targetX = onRightHalf
+    ? Math.round(area.x + edgeMargin)
+    : Math.round(area.x + area.width - b.width - edgeMargin);
+  const startX = b.x;
+  const fixedY = b.y;
+  const durationMs = 180;
+  const startedAt = Date.now();
+
+  if (Math.abs(targetX - startX) < 4) {
+    mainWin.setPosition(targetX, fixedY);
+    return;
+  }
+
+  swapAnimTimer = setInterval(() => {
+    if (!mainWin || mainWin.isDestroyed()) {
+      stopSwapAnimation();
+      return;
+    }
+    const rawT = Math.min(1, (Date.now() - startedAt) / durationMs);
+    const ease = 1 - Math.pow(1 - rawT, 3); // Cubic ease-out
+    const curX = Math.round(startX + (targetX - startX) * ease);
+    mainWin.setPosition(curX, fixedY);
+    if (rawT >= 1) {
+      stopSwapAnimation();
+    }
+  }, 16);
+}
 
 /**
  * Generates a crisp 32x32 Signal-Orange rounded badge Tray icon purely in-memory
@@ -189,6 +240,10 @@ function updateTrayMenu() {
     },
     { type: 'separator' },
     {
+      label: `一键换边 · 左 ⇄ 右 (${SWAP_HOTKEY_LABEL})`,
+      click: () => swapDesktopSide(),
+    },
+    {
       label: clickThrough ? `解锁鼠标拖动 (${HOTKEY_LABEL})` : `锁定鼠标穿透 (${HOTKEY_LABEL})`,
       click: () => setClickThroughState(!clickThrough),
     },
@@ -298,8 +353,19 @@ async function createDesktopAvatarWindow() {
   }
 
   // Auto-grant microphone & webcam permissions for standalone desktop voice lip-sync & 52-ARKit face tracking
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+    return permission === 'media' || permission === 'camera' || permission === 'microphone' || permission === 'mediaKeySystem';
+  });
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback, details) => {
     if (permission === 'media' || permission === 'mediaKeySystem') {
+      if (isMac && systemPreferences?.askForMediaAccess) {
+        const types = Array.isArray(details?.mediaTypes) ? details.mediaTypes : ['video', 'audio'];
+        const reqs = [];
+        if (types.includes('video')) reqs.push(systemPreferences.askForMediaAccess('camera').catch(() => true));
+        if (types.includes('audio')) reqs.push(systemPreferences.askForMediaAccess('microphone').catch(() => true));
+        Promise.all(reqs).then(() => callback(true)).catch(() => callback(true));
+        return;
+      }
       callback(true);
       return;
     }
@@ -345,8 +411,13 @@ async function createDesktopAvatarWindow() {
 
 ipcMain.on('desktop:move-by', (_ev, dx, dy) => {
   if (!mainWin || mainWin.isDestroyed()) return;
+  stopSwapAnimation();
   const b = mainWin.getBounds();
   mainWin.setPosition(Math.round(b.x + dx), Math.round(b.y + dy));
+});
+
+ipcMain.on('desktop:swap-side', () => {
+  swapDesktopSide();
 });
 
 ipcMain.on('desktop:resize-by', (_ev, factor) => {
@@ -385,9 +456,12 @@ if (!gotLock) {
     createTray();
     await createDesktopAvatarWindow();
 
-    // Global hotkey (Cmd+Shift+L on macOS, Ctrl+Shift+L on Windows/Linux) toggles click-through lock
+    // Global hotkeys: click-through lock & one-click swap screen side (Left <-> Right)
     globalShortcut.register('CommandOrControl+Shift+L', () => {
       setClickThroughState(!clickThrough);
+    });
+    globalShortcut.register('CommandOrControl+Shift+S', () => {
+      swapDesktopSide();
     });
 
     app.on('activate', () => {
@@ -400,6 +474,7 @@ if (!gotLock) {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  stopSwapAnimation();
   if (cursorTimer) clearInterval(cursorTimer);
   if (staticServer) {
     try {

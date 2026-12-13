@@ -71,6 +71,7 @@ export function useI18n(): I18nContextValue {
 export const EXPR_LABELS: Record<ExpressionId, { zh: string; en: string }> = {
   normal: { zh: '默认', en: 'Normal' },
   happy: { zh: '开心', en: 'Happy' },
+  troubled: { zh: '委屈', en: 'Troubled' },
   tsun: { zh: '傲娇', en: 'Tsun' },
   wink: { zh: '眨眼', en: 'Wink' },
   surprised: { zh: '惊喜', en: 'Surprised' },

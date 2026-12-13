@@ -22,6 +22,7 @@ export interface Live2DStageHandle {
   captureSnapshot: () => string | null;
   resetCamera: () => void;
   setZoomDelta: (factor: number) => void;
+  triggerBlinkNow: () => void;
   startPresenterPiP: (bg: PresenterPiPBackground) => Promise<void>;
   setPresenterPiPBackground: (bg: PresenterPiPBackground) => void;
   stopPresenterPiP: () => Promise<void>;
@@ -52,6 +53,9 @@ interface Live2DStageProps {
   onEffectiveParamsSample?: (params: RigParams) => void;
   /** High-frequency 60 FPS callback ref (updates live telemetry bars via DOM refs with zero React re-renders). */
   onLiveFrameRef?: React.MutableRefObject<((params: RigParams, phys: PhysicsOutputs) => void) | null>;
+  /** High-frequency 60 FPS audio waveform callback ref (zero React re-renders). */
+  onAudioBarsRef?: React.MutableRefObject<((bars: number[], vowel: string, level: number) => void) | null>;
+  onDynamicZChange?: (swappedIds: string[]) => void;
   onPiPStateChange?: (active: boolean) => void;
   onTelemetrySample?: (telemetry: MocapTelemetry) => void;
   onLandmarksChange: (next: AvatarLandmarks) => void;
@@ -109,6 +113,8 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
       onZoomChange,
       onEffectiveParamsSample,
       onLiveFrameRef,
+      onAudioBarsRef,
+      onDynamicZChange,
       onPiPStateChange,
       onTelemetrySample,
       onLandmarksChange,
@@ -162,6 +168,10 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
     activeMotionRef.current = activeMotion;
     const highlightedRef = useRef(highlightedPartId);
     highlightedRef.current = highlightedPartId;
+    const onDynamicZChangeRef = useRef(onDynamicZChange);
+    onDynamicZChangeRef.current = onDynamicZChange;
+    const lastDynamicZKeyRef = useRef('');
+    const manualBlinkTriggerRef = useRef(false);
 
     const smoothParamsRef = useRef<RigParams>({ ...manualParams });
     const pointerRef = useRef({ active: false, nx: 0, ny: 0, lastMovedAt: 0 });
@@ -285,6 +295,9 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
         const t = targetCameraRef.current;
         const z = Math.max(0.42, Math.min(3.4, t.zoom * factor));
         targetCameraRef.current = { ...t, zoom: z };
+      },
+      triggerBlinkNow: () => {
+        manualBlinkTriggerRef.current = true;
       },
       startPresenterPiP,
       setPresenterPiPBackground: (bg: PresenterPiPBackground) => {
@@ -528,12 +541,16 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
           target.armR = Math.max(-1, Math.min(1, target.armR + (mx * 0.16 - my * 0.10) * amp));
         }
 
-        // 3) Audio Microphone Lip-Sync Fusion (works both standalone & alongside webcam mocap!)
-        if (ms.audioLipSync && audio.isRunning()) {
+        // 3) Audio 5-Vowel Lip-Sync Fusion (supports live Mic AND local audio file playback!)
+        const audioActive = (ms.audioLipSync && audio.isMicRunning()) || audio.isFilePlaying();
+        if (audioActive) {
           const a = audio.sample();
+          onAudioBarsRef?.current?.(a.bars, a.vowel, a.level);
           if (a.open > 0.04) {
             target.mouthOpenY = Math.max(target.mouthOpenY, a.open);
-            target.mouthFunnel = Math.max(target.mouthFunnel, a.funnel * 0.7);
+            target.mouthForm = a.form;
+            target.mouthFunnel = Math.max(target.mouthFunnel, a.funnel * 0.85);
+            target.mouthPucker = Math.max(target.mouthPucker, a.pucker * 0.85);
           }
           if (mocapTelemetry) {
             mocapTelemetry.audioLevel = a.level;
@@ -553,6 +570,8 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
               audioLevel: a.level,
             };
           }
+        } else {
+          onAudioBarsRef?.current?.([], 'closed', 0);
         }
 
         // 4) Procedural Motion Override
@@ -582,15 +601,28 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
           }
         }
 
-        // 5) Asymmetric Natural Anime Auto-Blink (fast close, airy open + cute double-blink!)
-        if (!remote && s.autoBlink && !(s.trackingMode === 'webcam' && mocapTelemetry?.faceDetected)) {
-          if (blinkStartAt < 0 && now >= nextBlinkAt) blinkStartAt = now;
+        // 5) Asymmetric Natural Anime Auto-Blink (fast close, airy open + cute double-blink + subtle brow dip!)
+        const forceBlink = manualBlinkTriggerRef.current;
+        if (forceBlink) {
+          manualBlinkTriggerRef.current = false;
+          blinkStartAt = now;
+        }
+        if (
+          !remote &&
+          (s.autoBlink || blinkStartAt >= 0) &&
+          !(s.trackingMode === 'webcam' && mocapTelemetry?.faceDetected && !forceBlink)
+        ) {
+          if (s.autoBlink && blinkStartAt < 0 && now >= nextBlinkAt) blinkStartAt = now;
           if (blinkStartAt >= 0) {
             const bt = (now - blinkStartAt) / blinkDuration;
             if (bt >= 1) {
               blinkStartAt = -1;
-              const dbl = Math.random() < 0.25;
-              nextBlinkAt = now + (dbl ? 210 : 2200 + Math.random() * 2900);
+              const rate = s.blinkRate || 'normal';
+              const minGap = rate === 'lively' ? 1100 : rate === 'calm' ? 4200 : 2200;
+              const randGap = rate === 'lively' ? 1600 : rate === 'calm' ? 3000 : 2900;
+              const dblProb = rate === 'lively' ? 0.34 : rate === 'calm' ? 0.12 : 0.25;
+              const dbl = Math.random() < dblProb;
+              nextBlinkAt = now + (dbl ? 210 : minGap + Math.random() * randGap);
             } else {
               // Fast crisp shut (0..0.34), tiny hold, soft airy reopen (0.38..1.0)
               const closeAmt =
@@ -601,6 +633,9 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
                     : Math.pow(Math.cos(((bt - 0.42) / 0.58) * (Math.PI * 0.5)), 1.25);
               target.eyeLOpen *= 1 - closeAmt;
               target.eyeROpen *= 1 - closeAmt;
+              // Organic brow micro-dip coupled with blink
+              target.browLY = Math.max(-1, target.browLY - closeAmt * 0.055);
+              target.browRY = Math.max(-1, target.browRY - closeAmt * 0.055);
             }
           }
         }
@@ -703,7 +738,13 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
         if (!skipHiddenRender) {
           renderer.render(modelRef.current, sp, physOut, cameraRef.current, {
             showMesh: s.showMesh,
+            showDeformers: s.showDeformers,
+            explodedView: s.explodedView,
+            soloPartId: s.soloPartId,
             highlightedPartId: highlightedRef.current,
+            glueEnabled: s.glueEnabled,
+            clippingMasksEnabled: s.clippingMasksEnabled,
+            dynamicDrawOrder: s.dynamicDrawOrder,
             bangsShadow: s.bangsShadow,
             eyeThroughBangs: s.eyeThroughBangs,
           });
@@ -751,6 +792,14 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
           lastUiSync = now;
           if (s.editLandmarks) {
             setCameraOverlay({ ...cameraRef.current });
+          }
+          if (onDynamicZChangeRef.current) {
+            const dynIds = renderer.getActiveDynamicZIds();
+            const key = dynIds.join(',');
+            if (key !== lastDynamicZKeyRef.current) {
+              lastDynamicZKeyRef.current = key;
+              onDynamicZChangeRef.current([...dynIds]);
+            }
           }
           if (mocapTelemetry) onTelemetrySample?.(mocapTelemetry);
         }
@@ -991,6 +1040,22 @@ export const Live2DStage = React.forwardRef<Live2DStageHandle, Live2DStageProps>
 
         {settings.editLandmarks && (
           <div className="absolute inset-0 pointer-events-none z-30">
+            {/* Rotation Deformer Anatomical Axis Lines */}
+            {(() => {
+              const neckP = normToStagePercent(model.landmarks.neckPivot.x, model.landmarks.neckPivot.y);
+              const headP = normToStagePercent(model.landmarks.headPivot.x, model.landmarks.headPivot.y);
+              const centerP = normToStagePercent(model.landmarks.headCenter.x, model.landmarks.headCenter.y);
+              const hairRP = normToStagePercent(model.landmarks.hairRootR.x, model.landmarks.hairRootR.y);
+              const hairLP = normToStagePercent(model.landmarks.hairRootL.x, model.landmarks.hairRootL.y);
+              return (
+                <svg className="absolute inset-0 w-full h-full pointer-events-none">
+                  <line x1={neckP.left} y1={neckP.top} x2={headP.left} y2={headP.top} stroke="#f97316" strokeWidth="2" strokeDasharray="4 3" />
+                  <line x1={headP.left} y1={headP.top} x2={centerP.left} y2={centerP.top} stroke="#0ea5e9" strokeWidth="2" strokeDasharray="4 3" />
+                  <line x1={centerP.left} y1={centerP.top} x2={hairRP.left} y2={hairRP.top} stroke="#6366f1" strokeWidth="1.5" strokeDasharray="3 3" opacity="0.7" />
+                  <line x1={centerP.left} y1={centerP.top} x2={hairLP.left} y2={hairLP.top} stroke="#6366f1" strokeWidth="1.5" strokeDasharray="3 3" opacity="0.7" />
+                </svg>
+              );
+            })()}
             <div className="absolute top-6 left-1/2 -translate-x-1/2 rounded-full border border-orange-500/35 bg-zinc-950/90 px-4 py-1.5 text-xs font-medium text-orange-100 shadow-lg backdrop-blur-md">
               {tr(
                 '锚点校准模式：拖拽控制点微调头颈、双眼、鼻尖、嘴部、双耳与发根支点',

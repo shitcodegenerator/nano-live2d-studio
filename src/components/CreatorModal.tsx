@@ -33,6 +33,68 @@ interface CreatorModalProps {
 type InputTab = 'upload' | 'generate';
 type DecomposeMode = 'precision-face' | 'fast-layered';
 
+/**
+ * Downscales oversized uploads (> 1536px or > 1.8 MB) on a local canvas while preserving
+ * full alpha transparency, keeping Worker request payloads compact and fast on Free tier.
+ */
+async function normalizeUploadedImageDataUrl(rawDataUrl: string, maxDim = 1536): Promise<string> {
+  return await new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || 0;
+      const h = img.naturalHeight || 0;
+      if (!w || !h) {
+        resolve(rawDataUrl);
+        return;
+      }
+      const needsResize = Math.max(w, h) > maxDim;
+      const isHeavy = rawDataUrl.length > 1_800_000;
+      if (!needsResize && !isHeavy) {
+        resolve(rawDataUrl);
+        return;
+      }
+      try {
+        const scale = needsResize ? maxDim / Math.max(w, h) : 1;
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, tw, th);
+
+        // Quick corner + sample alpha check: preserve PNG alpha if transparent, otherwise compact JPEG
+        const probe = document.createElement('canvas');
+        probe.width = 32;
+        probe.height = 32;
+        const pctx = probe.getContext('2d');
+        let hasAlpha = true;
+        if (pctx) {
+          pctx.drawImage(canvas, 0, 0, 32, 32);
+          const d = pctx.getImageData(0, 0, 32, 32).data;
+          hasAlpha = false;
+          for (let i = 3; i < d.length; i += 4) {
+            if (d[i] < 250) {
+              hasAlpha = true;
+              break;
+            }
+          }
+        }
+        const out = hasAlpha ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.92);
+        resolve(out.length < rawDataUrl.length || needsResize ? out : rawDataUrl);
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
+
 export const CreatorModal: React.FC<CreatorModalProps> = ({
   open,
   hasApiKey,
@@ -108,10 +170,12 @@ export const CreatorModal: React.FC<CreatorModalProps> = ({
       setStreamedParts([]);
       const reader = new FileReader();
       reader.onload = () => {
-        const dataUrl = String(reader.result);
-        setSourceImageUrl(dataUrl);
-        setCharacterName((curr) => curr || file.name.replace(/\.[^.]+$/, ''));
-        inspectImage(dataUrl);
+        const rawUrl = String(reader.result);
+        void normalizeUploadedImageDataUrl(rawUrl).then((dataUrl) => {
+          setSourceImageUrl(dataUrl);
+          setCharacterName((curr) => curr || file.name.replace(/\.[^.]+$/, ''));
+          inspectImage(dataUrl);
+        });
       };
       reader.readAsDataURL(file);
     },
@@ -414,7 +478,11 @@ export const CreatorModal: React.FC<CreatorModalProps> = ({
                         e.target.value = '';
                         if (!f) return;
                         const r = new FileReader();
-                        r.onload = () => setRefImageUrl(String(r.result));
+                        r.onload = () => {
+                          void normalizeUploadedImageDataUrl(String(r.result)).then((normalized) => {
+                            setRefImageUrl(normalized);
+                          });
+                        };
                         r.readAsDataURL(f);
                       }}
                     />

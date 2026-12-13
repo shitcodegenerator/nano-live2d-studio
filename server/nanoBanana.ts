@@ -1,8 +1,9 @@
-import { GoogleGenAI } from '@google/genai';
 import type { AvatarLandmarks, PartGroup, PartRole, RigPart } from '../src/types/rig.js';
 
 export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-3';
 export const DEFAULT_VISION_MODEL = 'gemini-4-hydrogen';
+
+const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 
 export interface GeminiConfig {
   apiKey: string;
@@ -25,6 +26,64 @@ export interface DecomposeOptions {
   aspectRatio?: '3:4' | '1:1' | '2:3' | '4:5';
   width?: number;
   height?: number;
+  /** When false (used by Cloudflare Workers SSE), parts are streamed and NOT retained in memory for the final summary. */
+  retainPartsInReturn?: boolean;
+  /** Concurrency for batch extraction (default 2 to avoid Gemini RPM 429 bursts). */
+  concurrency?: number;
+  signal?: AbortSignal;
+}
+
+export interface DecomposePartStepMeta {
+  id: string;
+  role: PartRole;
+  name: string;
+  zIndex: number;
+}
+
+export interface DecomposeStepPlan {
+  mode: DecomposeMode;
+  tryNative4Layer: boolean;
+  macroRoles: PartRole[];
+  specs: DecomposePartStepMeta[];
+}
+
+export type GeminiErrorCode =
+  | 'auth'
+  | 'billing'
+  | 'permission'
+  | 'paid_tier_required'
+  | 'rate_limit'
+  | 'bad_request'
+  | 'upstream_transient'
+  | 'timeout'
+  | 'aborted'
+  | 'unknown';
+
+export interface GeminiErrorMeta {
+  error: string;
+  status: number;
+  code: GeminiErrorCode;
+  retryable: boolean;
+  fatal: boolean;
+}
+
+export class GeminiApiError extends Error {
+  status: number;
+  code: GeminiErrorCode;
+  retryable: boolean;
+  fatal: boolean;
+
+  constructor(
+    message: string,
+    opts: { status: number; code: GeminiErrorCode; retryable: boolean; fatal: boolean }
+  ) {
+    super(message);
+    this.name = 'GeminiApiError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.retryable = opts.retryable;
+    this.fatal = opts.fatal;
+  }
 }
 
 export interface ProgressCallback {
@@ -51,26 +110,215 @@ export function resolveModels(cfg: GeminiConfig): { imageModel: string; visionMo
   };
 }
 
-function createClient(cfg: GeminiConfig): GoogleGenAI {
-  return new GoogleGenAI({
-    apiKey: cfg.apiKey,
-    httpOptions: {
-      apiVersion: 'v1beta',
-      timeout: 360_000,
-    },
-  });
+function createAbortError(message = '任务已中止'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortErr(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as any).name === 'AbortError');
 }
 
 function stripDataUrl(input: string): { data: string; mimeType: string } {
-  const match = input.match(/^data:([^;]+);base64,(.+)$/);
+  const trimmed = (input || '').trim();
+  const match = trimmed.match(/^data:([^;]+);base64,(.+)$/s);
   if (match) {
     return { mimeType: match[1], data: match[2] };
   }
-  return { mimeType: 'image/png', data: input };
+  if (!trimmed || trimmed.startsWith('/') || /^https?:\/\//i.test(trimmed)) {
+    throw new GeminiApiError(
+      '源图像格式无效：服务端仅接受 Base64 Data URL，请刷新页面或重新上传图片。',
+      { status: 400, code: 'bad_request', retryable: false, fatal: true }
+    );
+  }
+  return { mimeType: 'image/png', data: trimmed };
 }
 
 function toDataUrl(base64: string, mimeType = 'image/png'): string {
   return `data:${mimeType};base64,${base64}`;
+}
+
+function extractRawErrorText(rawBody: string): { message: string; statusText?: string } {
+  const trimmed = rawBody.trim();
+  if (trimmed.startsWith('{') || trimmed.includes('{"error":')) {
+    try {
+      const start = trimmed.indexOf('{');
+      const parsed = JSON.parse(trimmed.slice(start));
+      const inner = parsed?.error?.message || parsed?.message || parsed?.error?.status;
+      const statusText = parsed?.error?.status;
+      if (typeof inner === 'string' && inner.trim()) {
+        return { message: inner.trim(), statusText: typeof statusText === 'string' ? statusText : undefined };
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return { message: trimmed };
+}
+
+function classifyHttpError(httpStatus: number, rawBody: string, modelName?: string): GeminiApiError {
+  const { message: extracted, statusText } = extractRawErrorText(rawBody);
+  const combined = `${statusText || ''} ${extracted}`.trim();
+  const shortDetail = extracted.length > 260 ? `${extracted.slice(0, 250)}...` : extracted;
+
+  if (httpStatus === 401 || /API_KEY_INVALID|UNAUTHENTICATED|API key not valid/i.test(combined)) {
+    return new GeminiApiError(
+      `[401] Gemini API Key 无效或未授权，请检查 Google AI Studio 密钥是否正确。${shortDetail ? ` (${shortDetail})` : ''}`,
+      { status: 401, code: 'auth', retryable: false, fatal: true }
+    );
+  }
+
+  if (httpStatus === 402 || /BILLING_DISABLED|payment required|billing account/i.test(combined)) {
+    return new GeminiApiError(
+      `[402] 当前 Google 账号未开通计费或账单余额不足，无法调用 ${modelName || DEFAULT_IMAGE_MODEL}。`,
+      { status: 402, code: 'billing', retryable: false, fatal: true }
+    );
+  }
+
+  if (httpStatus === 403 || /PERMISSION_DENIED/i.test(combined)) {
+    return new GeminiApiError(
+      `[403] 当前 API Key 无权访问 ${modelName || DEFAULT_IMAGE_MODEL}（请确认已开通计费且所在地区支持）。${shortDetail ? ` (${shortDetail})` : ''}`,
+      { status: 403, code: 'permission', retryable: false, fatal: true }
+    );
+  }
+
+  if (httpStatus === 429 || /RESOURCE_EXHAUSTED/i.test(combined)) {
+    // Detect permanent zero-quota / Free Tier rejection vs transient RPM rate limits
+    const isZeroQuota =
+      /limit:\s*0\b|free_?tier|FreeTier|paid.?tier|not available on the free|billing.*required|quota exceeded.*limit.*0/i.test(
+        combined
+      );
+    if (isZeroQuota) {
+      return new GeminiApiError(
+        `[429] 当前 API Key 属于免费层或 ${modelName || DEFAULT_IMAGE_MODEL} 配额为 0：Nano Banana 3 仅支持已绑定计费的 Paid Tier Key，请在 Google AI Studio 开通计费后再试。`,
+        { status: 429, code: 'paid_tier_required', retryable: false, fatal: true }
+      );
+    }
+    return new GeminiApiError(
+      `[429] Gemini API 触发速率限制 (RPM/TPM)，正在自动退避重试。${shortDetail ? ` (${shortDetail})` : ''}`,
+      { status: 429, code: 'rate_limit', retryable: true, fatal: false }
+    );
+  }
+
+  if (httpStatus === 400 || /INVALID_ARGUMENT/i.test(combined)) {
+    return new GeminiApiError(
+      `[400] 请求参数被 Gemini API 拒绝：${shortDetail || 'Invalid argument'}`,
+      { status: 400, code: 'bad_request', retryable: false, fatal: true }
+    );
+  }
+
+  if (httpStatus === 404 || /NOT_FOUND/i.test(combined)) {
+    return new GeminiApiError(
+      `[404] 模型 ${modelName || ''} 不存在或不可用，请在 API 设置中检查模型名称。`,
+      { status: 404, code: 'bad_request', retryable: false, fatal: true }
+    );
+  }
+
+  if (httpStatus >= 500 || httpStatus === 408 || /UNAVAILABLE|DEADLINE_EXCEEDED|OVERLOADED/i.test(combined)) {
+    return new GeminiApiError(
+      `[${httpStatus}] Google Gemini 服务暂时波动或过载，可稍后自动重试。${shortDetail ? ` (${shortDetail})` : ''}`,
+      { status: httpStatus >= 500 ? httpStatus : 503, code: 'upstream_transient', retryable: true, fatal: false }
+    );
+  }
+
+  return new GeminiApiError(
+    `[${httpStatus}] ${shortDetail || 'Gemini API 请求失败，请稍后重试'}`,
+    { status: httpStatus || 500, code: 'unknown', retryable: false, fatal: false }
+  );
+}
+
+export function getGeminiErrorMeta(err: unknown, fallback = 'Gemini API 请求失败，请稍后重试'): GeminiErrorMeta {
+  if (err instanceof GeminiApiError) {
+    return {
+      error: err.message,
+      status: err.status,
+      code: err.code,
+      retryable: err.retryable,
+      fatal: err.fatal,
+    };
+  }
+  if (isAbortErr(err)) {
+    return {
+      error: '任务已中止',
+      status: 499,
+      code: 'aborted',
+      retryable: false,
+      fatal: true,
+    };
+  }
+  const msg = formatGeminiError(err, fallback);
+  const isTransient = /429|503|504|DEADLINE|UNAVAILABLE|OVERLOADED|fetch failed|timeout/i.test(msg);
+  return {
+    error: msg,
+    status: isTransient ? 503 : 500,
+    code: isTransient ? 'upstream_transient' : 'unknown',
+    retryable: isTransient,
+    fatal: !isTransient,
+  };
+}
+
+/**
+ * Lightweight direct REST client for Google Gemini v1beta Interactions API.
+ * Avoids bundling heavy SDK validators on Cloudflare Workers (saving CPU/RAM)
+ * and disables hidden 4x SDK retries on permanent 429 Free-Tier rejections.
+ */
+async function createInteractionRest(
+  cfg: GeminiConfig,
+  payload: Record<string, unknown>,
+  opts?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<any> {
+  if (opts?.signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const timeoutMs = opts?.timeoutMs ?? 300_000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Gemini API 请求超时')), timeoutMs);
+
+  const onParentAbort = () => controller.abort(opts?.signal?.reason || createAbortError());
+  opts?.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  try {
+    const res = await fetch(GEMINI_INTERACTIONS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'x-goog-api-key': cfg.apiKey,
+      },
+      body: JSON.stringify({ store: false, ...payload }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw classifyHttpError(res.status, errText, String(payload.model || ''));
+    }
+
+    return await res.json();
+  } catch (err) {
+    if (err instanceof GeminiApiError) throw err;
+    if (opts?.signal?.aborted || isAbortErr(err)) throw createAbortError();
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (/abort|timeout/i.test(rawMsg)) {
+      throw new GeminiApiError('Gemini 上游请求超时，请重试', {
+        status: 504,
+        code: 'timeout',
+        retryable: true,
+        fatal: false,
+      });
+    }
+    throw new GeminiApiError(`上游网络异常：${formatGeminiError(err)}`, {
+      status: 503,
+      code: 'upstream_transient',
+      retryable: true,
+      fatal: false,
+    });
+  } finally {
+    clearTimeout(timer);
+    opts?.signal?.removeEventListener('abort', onParentAbort);
+  }
 }
 
 function extractFromInteraction(interaction: any): { images: ExtractedImage[]; text: string } {
@@ -93,6 +341,17 @@ function extractFromInteraction(interaction: any): { images: ExtractedImage[]; t
     }
   }
 
+  // Fallback for legacy outputs array shape if returned by any custom proxy/model
+  if (images.length === 0 && Array.isArray(interaction?.outputs)) {
+    for (const block of interaction.outputs) {
+      if (block?.type === 'image' && block?.data) {
+        images.push({ data: block.data, mimeType: block.mime_type || 'image/png' });
+      } else if (block?.type === 'text' && typeof block?.text === 'string') {
+        textChunks.push(block.text);
+      }
+    }
+  }
+
   if (images.length === 0 && interaction?.output_image?.data) {
     images.push({
       data: interaction.output_image.data,
@@ -107,6 +366,7 @@ function extractFromInteraction(interaction: any): { images: ExtractedImage[]; t
 }
 
 export function formatGeminiError(err: unknown, fallback = 'Gemini API 请求失败，请稍后重试'): string {
+  if (err instanceof GeminiApiError) return err.message;
   let msg = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
   msg = msg.trim();
 
@@ -127,6 +387,25 @@ export function formatGeminiError(err: unknown, fallback = 'Gemini API 请求失
   return msg || fallback;
 }
 
+async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    await new Promise((r) => setTimeout(r, ms));
+    return;
+  }
+  if (signal.aborted) throw createAbortError();
+  await new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function invokeNanoBanana3(
   cfg: GeminiConfig,
   args: {
@@ -136,9 +415,11 @@ async function invokeNanoBanana3(
     imageSize?: '1K' | '2K';
     transparent?: boolean;
     thinkingLevel?: 'minimal' | 'medium' | 'high';
+    signal?: AbortSignal;
+    /** Number of transient retries inside this call (default 0 for single-step stateless endpoints so browser handles backoff). */
+    transientRetries?: number;
   }
 ): Promise<{ images: ExtractedImage[]; text: string; model: string }> {
-  const ai = createClient(cfg);
   const { imageModel } = resolveModels(cfg);
 
   const inputBlocks: any[] = [];
@@ -171,34 +452,58 @@ async function invokeNanoBanana3(
     req.generation_config = { thinking_level: args.thinkingLevel };
   }
 
-  let lastErr: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const maxTransientRetries = args.transientRetries ?? 0;
+  let thinkingStripped = false;
+  let transientAttempt = 0;
+
+  while (true) {
     try {
-      const interaction = await (ai.interactions as any).create(req);
+      const interaction = await createInteractionRest(cfg, req, { signal: args.signal });
       const parsed = extractFromInteraction(interaction);
       if (parsed.images.length > 0) {
         return { images: parsed.images, text: parsed.text, model: imageModel };
       }
-      lastErr = new Error(parsed.text || 'Nano Banana 3 未返回图像数据');
+      throw new GeminiApiError(parsed.text || 'Nano Banana 3 未返回图像数据', {
+        status: 502,
+        code: 'upstream_transient',
+        retryable: true,
+        fatal: false,
+      });
     } catch (err) {
-      lastErr = err;
+      if (isAbortErr(err)) throw err;
+      const apiErr = err instanceof GeminiApiError ? err : null;
       const errStr = String((err as any)?.message || err);
-      if (attempt === 0 && /thinking_level|Unknown name/i.test(errStr) && req.generation_config) {
+
+      // Compatibility fallback if a user configures a custom older model that rejects thinking_level
+      if (!thinkingStripped && /thinking_level|Unknown name/i.test(errStr) && req.generation_config) {
+        thinkingStripped = true;
         delete req.generation_config;
         continue;
       }
-      if (attempt === 0 && /429|503|DEADLINE|UNAVAILABLE|fetch failed/i.test(errStr)) {
-        await new Promise((r) => setTimeout(r, 1500));
+
+      // Never retry permanent auth/billing/free-tier/400 errors!
+      if (apiErr && (apiErr.fatal || !apiErr.retryable)) {
+        throw apiErr;
+      }
+
+      if (apiErr?.retryable && transientAttempt < maxTransientRetries) {
+        const delayMs = 2500 * Math.pow(2, transientAttempt);
+        transientAttempt++;
+        await sleepWithSignal(delayMs, args.signal);
         continue;
       }
-      break;
+
+      throw err;
     }
   }
-  throw new Error(formatGeminiError(lastErr));
 }
 
-async function invokeVisionJson(cfg: GeminiConfig, prompt: string, inputImage?: string): Promise<string> {
-  const ai = createClient(cfg);
+async function invokeVisionJson(
+  cfg: GeminiConfig,
+  prompt: string,
+  inputImage?: string,
+  signal?: AbortSignal
+): Promise<string> {
   const { visionModel } = resolveModels(cfg);
 
   const input: any = inputImage
@@ -212,15 +517,22 @@ async function invokeVisionJson(cfg: GeminiConfig, prompt: string, inputImage?: 
       ]
     : prompt;
 
-  const interaction = await (ai.interactions as any).create({
-    model: visionModel,
-    input,
-  });
+  const interaction = await createInteractionRest(
+    cfg,
+    {
+      model: visionModel,
+      input,
+    },
+    { signal, timeoutMs: 60_000 }
+  );
   const parsed = extractFromInteraction(interaction);
   return parsed.text;
 }
 
-export async function testGeminiConnection(cfg: GeminiConfig): Promise<{
+export async function testGeminiConnection(
+  cfg: GeminiConfig,
+  signal?: AbortSignal
+): Promise<{
   ok: boolean;
   imageModel: string;
   visionModel: string;
@@ -229,20 +541,21 @@ export async function testGeminiConnection(cfg: GeminiConfig): Promise<{
 }> {
   const start = Date.now();
   const { imageModel, visionModel } = resolveModels(cfg);
-  await invokeVisionJson(cfg, 'Return ONLY valid JSON: {"status":"ok"}');
+  await invokeVisionJson(cfg, 'Return ONLY valid JSON: {"status":"ok"}', undefined, signal);
   const latencyMs = Date.now() - start;
   return {
     ok: true,
     imageModel,
     visionModel,
     latencyMs,
-    message: `Google Gemini 官方 API 连接正常 (${latencyMs}ms · ${imageModel})`,
+    message: `API Key 连通正常 (${latencyMs}ms · 文本模型 ${visionModel} 可用；注意：图像生成/拆件模型 ${imageModel} 需已开通计费的 Paid Tier Key)`,
   };
 }
 
 export async function generateCharacterWithNB3(
   cfg: GeminiConfig,
-  req: GenerateCharacterRequest
+  req: GenerateCharacterRequest,
+  signal?: AbortSignal
 ): Promise<{ imageUrl: string; text?: string; model: string }> {
   const aspectRatio = req.aspectRatio || '3:4';
   const imageSize = req.imageSize || '2K';
@@ -266,6 +579,8 @@ export async function generateCharacterWithNB3(
     imageSize,
     transparent: true,
     thinkingLevel: 'medium',
+    signal,
+    transientRetries: 1,
   });
 
   if (result.images.length === 0) {
@@ -283,7 +598,8 @@ export async function isolateCharacterBackground(
   cfg: GeminiConfig,
   imageInput: string,
   aspectRatio = '3:4',
-  imageSize: '1K' | '2K' = '1K'
+  imageSize: '1K' | '2K' = '1K',
+  signal?: AbortSignal
 ): Promise<string> {
   const result = await invokeNanoBanana3(cfg, {
     inputImages: [imageInput],
@@ -291,6 +607,8 @@ export async function isolateCharacterBackground(
     imageSize,
     transparent: true,
     thinkingLevel: 'medium',
+    signal,
+    transientRetries: 0,
     prompt:
       'Segment and isolate ONLY the anime character onto a transparent background. ' +
       'Preserve every pixel of the character at the EXACT original canvas coordinates, scale, framing, colors, and fine hair edges. ' +
@@ -400,7 +718,8 @@ function clampLandmarks(l: any): AvatarLandmarks {
 
 export async function detectCharacterLandmarks(
   cfg: GeminiConfig,
-  imageInput: string
+  imageInput: string,
+  signal?: AbortSignal
 ): Promise<LandmarkDetectionResult> {
   try {
     const raw = await invokeVisionJson(
@@ -436,7 +755,8 @@ Return ONLY raw valid JSON matching this schema (no markdown fences):
     "bangsRoot": { "x": number, "y": number }
   }
 }`,
-      imageInput
+      imageInput,
+      signal
     );
     const jsonMatch = raw.match(/\{[\s\S]*\}/);
     const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : raw);
@@ -452,6 +772,9 @@ Return ONLY raw valid JSON matching this schema (no markdown fences):
       };
     }
   } catch (err) {
+    // Propagate abort & fatal key/auth/billing/bad-request errors immediately so we never launch 30 doomed image calls!
+    if (isAbortErr(err)) throw err;
+    if (err instanceof GeminiApiError && err.fatal) throw err;
     console.warn('[Landmarks] Fallback to default proportions:', err instanceof Error ? err.message : err);
   }
   const fallback = getDefaultLandmarks();
@@ -549,9 +872,43 @@ export function getPrecisionPartSpecs(
 
   specs.push(
     {
+      role: 'arm_r',
+      id: 'arm_r',
+      name: '右臂与衣袖（画左·肩关节）',
+      group: 'body',
+      zIndex: 18,
+      depth: -0.16,
+      followHead: 0.04,
+      physicsWeight: 0.45,
+      meshCols: 10,
+      meshRows: 16,
+      getPivot: (l) => ({
+        x: Math.max(0.08, l.bustCenter.x - l.bustCenter.w * 0.56),
+        y: Math.max(0.18, l.neckPivot.y + 0.06),
+      }),
+      prompt: `Extract ONLY the COMPLETE, 100% SOLID arm, sleeve, cuff, and hand on the VIEWER'S LEFT side of the character. Extend the upper shoulder cap smoothly inward by ~18 pixels behind the torso raglan seam (LIVE2D SHOULDER-TUCK) so shoulder-pivoted breathing swing NEVER opens a gap! Remove torso chest, neck, head, hair, and the opposite right-side arm completely. ${STYLE_LOCK} ${AMODAL_GUARD} ${REGISTRATION_GUARD}`,
+    },
+    {
+      role: 'arm_l',
+      id: 'arm_l',
+      name: '左臂与衣袖（画右·肩关节）',
+      group: 'body',
+      zIndex: 18,
+      depth: -0.16,
+      followHead: 0.04,
+      physicsWeight: 0.45,
+      meshCols: 10,
+      meshRows: 16,
+      getPivot: (l) => ({
+        x: Math.min(0.92, l.bustCenter.x + l.bustCenter.w * 0.56),
+        y: Math.max(0.18, l.neckPivot.y + 0.06),
+      }),
+      prompt: `Extract ONLY the COMPLETE, 100% SOLID arm, sleeve, cuff, and hand on the VIEWER'S RIGHT side of the character. Extend the upper shoulder cap smoothly inward by ~18 pixels behind the torso raglan seam (LIVE2D SHOULDER-TUCK) so shoulder-pivoted breathing swing NEVER opens a gap! Remove torso chest, neck, head, hair, and the opposite left-side arm completely. ${STYLE_LOCK} ${AMODAL_GUARD} ${REGISTRATION_GUARD}`,
+    },
+    {
       role: 'body',
       id: 'body',
-      name: '身体与服装（含颈塞）',
+      name: '躯干与衣领（含颈塞）',
       group: 'body',
       zIndex: 20,
       depth: -0.1,
@@ -560,7 +917,7 @@ export function getPrecisionPartSpecs(
       meshCols: 16,
       meshRows: 24,
       getPivot: (l) => l.neckPivot,
-      prompt: `Extract ONLY the COMPLETE, 100% SOLID neck, collar, shoulders, jacket/outfit, arms, skirt, and torso. Remove head, face, ears, and ALL hair strands. Reconstruct fabric/skin cleanly behind removed hair. LIVE2D NECK-PLUG: Extend the neck cylinder cleanly upward by 25% into the hidden jaw area with a smooth rounded skin top. ${STYLE_LOCK} ${AMODAL_GUARD} ${REGISTRATION_GUARD}`,
+      prompt: `Extract ONLY the COMPLETE, 100% SOLID neck, collar, chest torso, jacket/top, skirt/waist, and upper legs — cleanly removing both hanging outer arms/sleeves along the natural shoulder/raglan seam (the arms are separate layers tucked behind zIndex 18). Remove head, face, ears, and ALL hair strands. Reconstruct fabric/skin cleanly behind removed hair. LIVE2D NECK-PLUG & GLUE SEAM: Extend the neck cylinder cleanly upward by 28% into the hidden jaw area with a smooth rounded skin top so head tilt/turn never cracks at the chin. ${STYLE_LOCK} ${AMODAL_GUARD} ${REGISTRATION_GUARD}`,
     },
     {
       role: 'ear_r',
@@ -593,7 +950,7 @@ export function getPrecisionPartSpecs(
     {
       role: 'head_base',
       id: 'head_base',
-      name: '无耳脸部底模（保留原厚涂光影）',
+      name: '无耳脸部底模（含补全额头）',
       group: 'head',
       zIndex: 35,
       depth: 0.05,
@@ -602,7 +959,7 @@ export function getPrecisionPartSpecs(
       meshCols: 16,
       meshRows: 16,
       getPivot: (l) => l.headPivot,
-      prompt: `Extract the EARLESS, FEATURELESS oval head and face skin base from the input illustration while STRICTLY PRESERVING the exact original painterly skin complexion, warm rosy peach cheek blush, soft jaw/cheek shading, and delicate painterly jawline contour! Do NOT whiten, flatten, or cel-shade the face! Keep the exact cheek blush and painterly shading untouched; ONLY erase the eyes, eyelashes, eyebrows, nose, mouth, front bangs, ears, and neck below the chin, seamlessly inpainting the erased forehead/eye/mouth patches with matching painterly skin texture. ${STYLE_LOCK} ${AMODAL_GUARD} ${REGISTRATION_GUARD}`,
+      prompt: `Extract the EARLESS, FEATURELESS oval head and face skin base from the input illustration while STRICTLY PRESERVING the exact original painterly skin complexion, warm rosy peach cheek blush, soft jaw/cheek shading, and delicate painterly jawline contour! Do NOT whiten, flatten, or cel-shade the face! LIVE2D FOREHEAD OVERPAINT (描き足し): Completely remove ALL front bangs and hair strands covering the forehead/temples, and solidly inpaint the entire hidden forehead oval with matching clean painterly skin so lifting or swaying bangs NEVER reveals dark hair residue or blank cutouts. Erase eyes, eyelashes, eyebrows, nose, mouth, ears, and neck below the chin cleanly. ${STYLE_LOCK} ${AMODAL_GUARD} ${REGISTRATION_GUARD}`,
     },
     {
       role: 'nose',
@@ -952,12 +1309,65 @@ function buildRigPart(
   };
 }
 
+const FAST_MACRO_ROLES: PartRole[] = ['back_hair', 'body', 'head_base', 'front_hair'];
+const FAST_FACE_ROLES: PartRole[] = [
+  'eye_r_sclera',
+  'eye_l_sclera',
+  'eye_r_iris',
+  'eye_l_iris',
+  'eye_r_lashes_upper',
+  'eye_l_lashes_upper',
+  'eye_r_closed',
+  'eye_l_closed',
+  'mouth_closed',
+  'mouth_cavity',
+  'brow_r',
+  'brow_l',
+];
+
+export function planDecomposeSteps(
+  mode: DecomposeMode,
+  flags: { hasTwinTails: boolean; hasAhoge: boolean; hasLongBackHair: boolean }
+): DecomposeStepPlan {
+  const allSpecs = getPrecisionPartSpecs(flags.hasTwinTails, flags.hasAhoge, flags.hasLongBackHair);
+  if (mode === 'fast-layered') {
+    const macroRoles = FAST_MACRO_ROLES.filter((role) => allSpecs.some((s) => s.role === role));
+    const faceSpecs = allSpecs.filter((s) => FAST_FACE_ROLES.includes(s.role));
+    const orderedSpecs = [
+      ...macroRoles
+        .map((role) => allSpecs.find((s) => s.role === role)!)
+        .filter(Boolean),
+      ...faceSpecs,
+    ];
+    return {
+      mode,
+      tryNative4Layer: true,
+      macroRoles,
+      specs: orderedSpecs.map((s) => ({ id: s.id, role: s.role, name: s.name, zIndex: s.zIndex })),
+    };
+  }
+  return {
+    mode,
+    tryNative4Layer: false,
+    macroRoles: [],
+    specs: allSpecs.map((s) => ({ id: s.id, role: s.role, name: s.name, zIndex: s.zIndex })),
+  };
+}
+
 export async function extractSinglePartWithNB3(
   cfg: GeminiConfig,
   sourceImage: string,
   spec: PartSpec,
   landmarks: AvatarLandmarks,
-  opts: { aspectRatio: string; imageSize: '1K' | '2K'; width: number; height: number; customInstruction?: string }
+  opts: {
+    aspectRatio: string;
+    imageSize: '1K' | '2K';
+    width: number;
+    height: number;
+    customInstruction?: string;
+    signal?: AbortSignal;
+    transientRetries?: number;
+  }
 ): Promise<RigPart> {
   const prompt = opts.customInstruction
     ? `${spec.prompt}\nAdditional artist refinement: ${opts.customInstruction}`
@@ -970,6 +1380,8 @@ export async function extractSinglePartWithNB3(
     imageSize: opts.imageSize,
     transparent: true,
     thinkingLevel: 'high',
+    signal: opts.signal,
+    transientRetries: opts.transientRetries ?? 0,
   });
 
   if (res.images.length === 0) {
@@ -979,180 +1391,63 @@ export async function extractSinglePartWithNB3(
   return buildRigPart(spec, res.images[0], landmarks, opts.width, opts.height);
 }
 
-export async function decomposeCharacterPipeline(
+export async function extractNative4LayersWithNB3(
   cfg: GeminiConfig,
   sourceImage: string,
-  options: DecomposeOptions,
-  onProgress: ProgressCallback
-): Promise<{ parts: RigPart[]; landmarks: AvatarLandmarks; cleanSourceUrl: string }> {
-  const width = options.width || 864;
-  const height = options.height || 1152;
-  const aspectRatio = options.aspectRatio || inferAspectRatio(width, height);
-  const imageSize = options.imageSize || '1K';
-  const { imageModel, visionModel } = resolveModels(cfg);
-
-  const isFast = options.mode === 'fast-layered';
-
-  onProgress({
-    step: 1,
-    totalSteps: isFast ? 10 : 30,
-    stage: 'landmarks',
-    message: `正在使用 ${visionModel} 识别面部五官、耳鼻、发型结构与颈部锚点...`,
-  });
-
-  const { landmarks, hasTwinTails, hasLongBackHair, hasAhoge } = await detectCharacterLandmarks(cfg, sourceImage);
-  const allPrecisionSpecs = getPrecisionPartSpecs(hasTwinTails, hasAhoge, hasLongBackHair);
-
-  if (isFast) {
-    const macroRoles: PartRole[] = ['back_hair', 'body', 'head_base', 'front_hair'];
-    const faceQuickSpecs: PartSpec[] = [
-      ...allPrecisionSpecs.filter((s) =>
-        [
-          'eye_r_sclera',
-          'eye_l_sclera',
-          'eye_r_iris',
-          'eye_l_iris',
-          'eye_r_lashes_upper',
-          'eye_l_lashes_upper',
-          'eye_r_closed',
-          'eye_l_closed',
-          'mouth_closed',
-          'mouth_cavity',
-          'brow_r',
-          'brow_l',
-        ].includes(s.role)
-      ),
-    ];
-
-    const totalSteps = 3 + faceQuickSpecs.length;
-    onProgress({
-      step: 2,
-      totalSteps,
-      stage: 'landmarks_done',
-      message: `锚点识别完成，正在调用 ${imageModel} 原生 4 层结构拆解...`,
-      landmarks,
-    });
-
-    const parts: RigPart[] = [];
-    try {
-      const nativeRes = await invokeNanoBanana3(cfg, {
-        inputImages: [sourceImage],
-        aspectRatio,
-        imageSize,
-        transparent: false,
-        thinkingLevel: 'high',
-        prompt: [
-          'Decompose this anime character illustration into 4 separate full-canvas registered transparent RGBA PNG layers, preserving the EXACT painterly art style and pixel coordinates:',
-          hasLongBackHair
-            ? '(1) Complete solid back hair & twin-tails behind the head and body on a transparent background;'
-            : '(1) Short rear scalp/nape back hair behind the head ending at the neck line (plus twin-tails if any), with NO invented long hair behind the torso, on a transparent background;',
-          '(2) Complete solid neck (with 25% rounded neck plug), collar, shoulders, outfit, and torso with head and hair removed on a transparent background;',
-          '(3) Complete solid featureless oval face skin base preserving exact original cheek blush and painterly skin shading, with eyes, lashes, brows, mouth, bangs, and neck cleanly erased on a transparent background;',
-          '(4) Exact visible front bangs and cheek side locks only (zero extra strands covering eyes) on a transparent background.',
-        ].join(' '),
-      });
-
-      if (nativeRes.images.length >= 4) {
-        const slice = nativeRes.images.length > 4 ? nativeRes.images.slice(-4) : nativeRes.images.slice(0, 4);
-        for (let i = 0; i < 4; i++) {
-          const spec = allPrecisionSpecs.find((s) => s.role === macroRoles[i])!;
-          const part = buildRigPart(spec, slice[i], landmarks, width, height);
-          parts.push(part);
-          onProgress({
-            step: 3,
-            totalSteps,
-            stage: 'part_ready',
-            message: `原生多层拆解完成：${part.name}`,
-            part,
-          });
-        }
-      }
-    } catch (err) {
-      console.warn('[NB3] Native 4-layer single call fell back to targeted extraction:', err);
-    }
-
-    const missingMacro = allPrecisionSpecs.filter(
-      (s) => macroRoles.includes(s.role) && !parts.some((p) => p.role === s.role)
-    );
-    const remainingSpecs = [...missingMacro, ...faceQuickSpecs];
-    let doneCount = 3;
-    const adjustedTotal = 3 + remainingSpecs.length;
-
-    const extracted = await runInBatches(remainingSpecs, 3, async (spec) => {
-      const part = await extractSinglePartWithNB3(cfg, sourceImage, spec, landmarks, {
-        aspectRatio,
-        imageSize,
-        width,
-        height,
-      });
-      doneCount++;
-      onProgress({
-        step: doneCount,
-        totalSteps: adjustedTotal,
-        stage: 'part_ready',
-        message: `部件已拆出：${part.name}`,
-        part,
-      });
-      return part;
-    });
-
-    parts.push(...extracted);
-    parts.sort((a, b) => a.zIndex - b.zIndex);
-
-    onProgress({
-      step: adjustedTotal,
-      totalSteps: adjustedTotal,
-      stage: 'done',
-      message: `极速拆件完成！共生成 ${parts.length} 个像素对齐 RGBA 图层`,
-      done: true,
-    });
-
-    return { parts, landmarks, cleanSourceUrl: sourceImage };
+  landmarks: AvatarLandmarks,
+  opts: {
+    aspectRatio?: string;
+    imageSize?: '1K' | '2K';
+    width?: number;
+    height?: number;
+    hasTwinTails?: boolean;
+    hasAhoge?: boolean;
+    hasLongBackHair?: boolean;
+    signal?: AbortSignal;
   }
+): Promise<RigPart[]> {
+  const width = opts.width || 864;
+  const height = opts.height || 1152;
+  const aspectRatio = opts.aspectRatio || inferAspectRatio(width, height);
+  const imageSize = opts.imageSize || '1K';
+  const hasLongBackHair = opts.hasLongBackHair ?? Boolean(landmarks.hasLongBackHair);
+  // Include back_hair spec even when hasLongBackHair is false so macro layer 0 always maps cleanly
+  const allSpecs = getPrecisionPartSpecs(opts.hasTwinTails ?? true, opts.hasAhoge ?? true, true);
 
-  // MODE 2: PRECISION-FACE (29+ commercial facial & hair anatomy)
-  const totalSteps = allPrecisionSpecs.length + 2;
-  onProgress({
-    step: 2,
-    totalSteps,
-    stage: 'landmarks_done',
-    message: `锚点识别完成，启动商业级高精面部全拆（${allPrecisionSpecs.length} 层：独立上下睫毛/双眼皮/饱满眼白/虹膜/口腔/双眉/发丝）...`,
-    landmarks,
+  const nativeRes = await invokeNanoBanana3(cfg, {
+    inputImages: [sourceImage],
+    aspectRatio,
+    imageSize,
+    transparent: false,
+    thinkingLevel: 'high',
+    signal: opts.signal,
+    transientRetries: 0,
+    prompt: [
+      'Decompose this anime character illustration into 4 separate full-canvas registered transparent RGBA PNG layers, preserving the EXACT painterly art style and pixel coordinates:',
+      hasLongBackHair
+        ? '(1) Complete solid back hair & twin-tails behind the head and body on a transparent background;'
+        : '(1) Short rear scalp/nape back hair behind the head ending at the neck line (plus twin-tails if any), with NO invented long hair behind the torso, on a transparent background;',
+      '(2) Complete solid neck (with 25% rounded neck plug), collar, shoulders, outfit, and torso with head and hair removed on a transparent background;',
+      '(3) Complete solid featureless oval face skin base preserving exact original cheek blush and painterly skin shading, with eyes, lashes, brows, mouth, bangs, and neck cleanly erased on a transparent background;',
+      '(4) Exact visible front bangs and cheek side locks only (zero extra strands covering eyes) on a transparent background.',
+    ].join(' '),
   });
 
-  let completed = 2;
-  const extracted = await runInBatches(allPrecisionSpecs, 3, async (spec) => {
-    const part = await extractSinglePartWithNB3(cfg, sourceImage, spec, landmarks, {
-      aspectRatio,
-      imageSize,
-      width,
-      height,
-    });
-    completed++;
-    onProgress({
-      step: completed,
-      totalSteps,
-      stage: 'part_ready',
-      message: `高精拆件完成 (${completed - 2}/${allPrecisionSpecs.length})：${part.name}`,
-      part,
-    });
-    return part;
-  });
-
-  extracted.sort((a, b) => a.zIndex - b.zIndex);
-
-  onProgress({
-    step: totalSteps,
-    totalSteps,
-    stage: 'done',
-    message: `高精面部全拆完成！共生成 ${extracted.length} 个独立 RGBA Live2D 图层。`,
-    done: true,
-  });
-
-  return { parts: extracted, landmarks, cleanSourceUrl: sourceImage };
+  const parts: RigPart[] = [];
+  if (nativeRes.images.length >= 4) {
+    const slice = nativeRes.images.length > 4 ? nativeRes.images.slice(-4) : nativeRes.images.slice(0, 4);
+    for (let i = 0; i < 4; i++) {
+      const role = FAST_MACRO_ROLES[i];
+      if (role === 'back_hair' && !hasLongBackHair) continue;
+      const spec = allSpecs.find((s) => s.role === role);
+      if (!spec) continue;
+      parts.push(buildRigPart(spec, slice[i], landmarks, width, height));
+    }
+  }
+  return parts;
 }
 
-export async function regenerateSinglePart(
+export async function extractPartByRole(
   cfg: GeminiConfig,
   sourceImage: string,
   role: PartRole,
@@ -1161,15 +1456,19 @@ export async function regenerateSinglePart(
     width?: number;
     height?: number;
     imageSize?: '1K' | '2K';
+    aspectRatio?: string;
     customInstruction?: string;
     hasLongBackHair?: boolean;
+    signal?: AbortSignal;
+    transientRetries?: number;
   }
 ): Promise<RigPart> {
   const width = opts.width || 864;
   const height = opts.height || 1152;
-  const aspectRatio = inferAspectRatio(width, height);
+  const aspectRatio = opts.aspectRatio || inferAspectRatio(width, height);
   const hasLongBackHair = opts.hasLongBackHair ?? Boolean(landmarks.hasLongBackHair);
-  const allSpecs = getPrecisionPartSpecs(true, true, hasLongBackHair);
+  // Ensure `back_hair` spec is always resolvable if requested directly
+  const allSpecs = getPrecisionPartSpecs(true, true, role === 'back_hair' ? true : hasLongBackHair);
   const spec: PartSpec =
     allSpecs.find((s) => s.role === role) || {
       role,
@@ -1192,23 +1491,240 @@ export async function regenerateSinglePart(
     width,
     height,
     customInstruction: opts.customInstruction,
+    signal: opts.signal,
+    transientRetries: opts.transientRetries ?? 0,
+  });
+}
+
+export async function decomposeCharacterPipeline(
+  cfg: GeminiConfig,
+  sourceImage: string,
+  options: DecomposeOptions,
+  onProgress: ProgressCallback
+): Promise<{ parts: RigPart[]; landmarks: AvatarLandmarks; cleanSourceUrl: string }> {
+  const width = options.width || 864;
+  const height = options.height || 1152;
+  const aspectRatio = options.aspectRatio || inferAspectRatio(width, height);
+  const imageSize = options.imageSize || '1K';
+  const retainParts = options.retainPartsInReturn ?? true;
+  const concurrency = Math.max(1, Math.min(3, options.concurrency ?? 2));
+  const { imageModel, visionModel } = resolveModels(cfg);
+
+  const isFast = options.mode === 'fast-layered';
+
+  onProgress({
+    step: 1,
+    totalSteps: isFast ? 10 : 30,
+    stage: 'landmarks',
+    message: `正在使用 ${visionModel} 识别面部五官、耳鼻、发型结构与颈部锚点...`,
+  });
+
+  const { landmarks, hasTwinTails, hasLongBackHair, hasAhoge } = await detectCharacterLandmarks(
+    cfg,
+    sourceImage,
+    options.signal
+  );
+  const allPrecisionSpecs = getPrecisionPartSpecs(hasTwinTails, hasAhoge, hasLongBackHair);
+
+  if (isFast) {
+    const macroRoles = FAST_MACRO_ROLES.filter((role) => allPrecisionSpecs.some((s) => s.role === role));
+    const faceQuickSpecs = allPrecisionSpecs.filter((s) => FAST_FACE_ROLES.includes(s.role));
+
+    const totalSteps = 3 + faceQuickSpecs.length;
+    onProgress({
+      step: 2,
+      totalSteps,
+      stage: 'landmarks_done',
+      message: `锚点识别完成，正在调用 ${imageModel} 原生 4 层结构拆解...`,
+      landmarks,
+    });
+
+    const parts: RigPart[] = [];
+    const emittedRoles = new Set<PartRole>();
+    try {
+      const nativeParts = await extractNative4LayersWithNB3(cfg, sourceImage, landmarks, {
+        aspectRatio,
+        imageSize,
+        width,
+        height,
+        hasTwinTails,
+        hasAhoge,
+        hasLongBackHair,
+        signal: options.signal,
+      });
+      for (const part of nativeParts) {
+        emittedRoles.add(part.role);
+        if (retainParts) parts.push(part);
+        onProgress({
+          step: 3,
+          totalSteps,
+          stage: 'part_ready',
+          message: `原生多层拆解完成：${part.name}`,
+          part,
+        });
+      }
+    } catch (err) {
+      // Do NOT swallow fatal key/auth/paid-tier errors into 16 more doomed subrequests!
+      if (isAbortErr(err)) throw err;
+      if (err instanceof GeminiApiError && err.fatal) throw err;
+      console.warn('[NB3] Native 4-layer single call fell back to targeted extraction:', err);
+    }
+
+    const missingMacro = allPrecisionSpecs.filter(
+      (s) => macroRoles.includes(s.role) && !emittedRoles.has(s.role)
+    );
+    const remainingSpecs = [...missingMacro, ...faceQuickSpecs];
+    let doneCount = 3;
+    const adjustedTotal = 3 + remainingSpecs.length;
+
+    const extracted = await runInBatches(
+      remainingSpecs,
+      concurrency,
+      async (spec, runSignal) => {
+        const part = await extractSinglePartWithNB3(cfg, sourceImage, spec, landmarks, {
+          aspectRatio,
+          imageSize,
+          width,
+          height,
+          signal: runSignal,
+          transientRetries: 2,
+        });
+        doneCount++;
+        onProgress({
+          step: doneCount,
+          totalSteps: adjustedTotal,
+          stage: 'part_ready',
+          message: `部件已拆出：${part.name}`,
+          part,
+        });
+        return retainParts ? part : (null as unknown as RigPart);
+      },
+      options.signal
+    );
+
+    if (retainParts) {
+      parts.push(...extracted.filter(Boolean));
+      parts.sort((a, b) => a.zIndex - b.zIndex);
+    }
+
+    onProgress({
+      step: adjustedTotal,
+      totalSteps: adjustedTotal,
+      stage: 'done',
+      message: `极速拆件完成！共生成 ${emittedRoles.size + remainingSpecs.length} 个像素对齐 RGBA 图层`,
+      done: true,
+    });
+
+    return { parts, landmarks, cleanSourceUrl: sourceImage };
+  }
+
+  // MODE 2: PRECISION-FACE (29+ commercial facial & hair anatomy)
+  const totalSteps = allPrecisionSpecs.length + 2;
+  onProgress({
+    step: 2,
+    totalSteps,
+    stage: 'landmarks_done',
+    message: `锚点识别完成，启动商业级高精面部全拆（${allPrecisionSpecs.length} 层：独立上下睫毛/双眼皮/饱满眼白/虹膜/口腔/双眉/发丝）...`,
+    landmarks,
+  });
+
+  let completed = 2;
+  const extracted = await runInBatches(
+    allPrecisionSpecs,
+    concurrency,
+    async (spec, runSignal) => {
+      const part = await extractSinglePartWithNB3(cfg, sourceImage, spec, landmarks, {
+        aspectRatio,
+        imageSize,
+        width,
+        height,
+        signal: runSignal,
+        transientRetries: 2,
+      });
+      completed++;
+      onProgress({
+        step: completed,
+        totalSteps,
+        stage: 'part_ready',
+        message: `高精拆件完成 (${completed - 2}/${allPrecisionSpecs.length})：${part.name}`,
+        part,
+      });
+      return retainParts ? part : (null as unknown as RigPart);
+    },
+    options.signal
+  );
+
+  const retained = retainParts ? extracted.filter(Boolean).sort((a, b) => a.zIndex - b.zIndex) : [];
+
+  onProgress({
+    step: totalSteps,
+    totalSteps,
+    stage: 'done',
+    message: `高精面部全拆完成！共生成 ${allPrecisionSpecs.length} 个独立 RGBA Live2D 图层。`,
+    done: true,
+  });
+
+  return { parts: retained, landmarks, cleanSourceUrl: sourceImage };
+}
+
+export async function regenerateSinglePart(
+  cfg: GeminiConfig,
+  sourceImage: string,
+  role: PartRole,
+  landmarks: AvatarLandmarks,
+  opts: {
+    width?: number;
+    height?: number;
+    imageSize?: '1K' | '2K';
+    customInstruction?: string;
+    hasLongBackHair?: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<RigPart> {
+  return extractPartByRole(cfg, sourceImage, role, landmarks, {
+    ...opts,
+    transientRetries: 1,
   });
 }
 
 async function runInBatches<T, R>(
   items: T[],
   concurrency: number,
-  worker: (item: T) => Promise<R>
+  worker: (item: T, signal: AbortSignal) => Promise<R>,
+  parentSignal?: AbortSignal
 ): Promise<R[]> {
   const results: R[] = new Array(items.length);
+  const batchController = new AbortController();
+  let firstError: unknown = null;
   let idx = 0;
+
+  const onParentAbort = () => batchController.abort(parentSignal?.reason || createAbortError());
+  if (parentSignal) {
+    if (parentSignal.aborted) throw createAbortError();
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
   async function next() {
-    while (idx < items.length) {
+    while (idx < items.length && !firstError && !batchController.signal.aborted) {
       const current = idx++;
-      results[current] = await worker(items[current]);
+      try {
+        results[current] = await worker(items[current], batchController.signal);
+      } catch (err) {
+        if (!firstError) {
+          firstError = err;
+          batchController.abort(err);
+        }
+        return;
+      }
     }
   }
-  const runners = Array.from({ length: Math.min(concurrency, items.length) }, () => next());
-  await Promise.all(runners);
-  return results;
+
+  try {
+    const runners = Array.from({ length: Math.min(concurrency, items.length) }, () => next());
+    await Promise.all(runners);
+    if (firstError) throw firstError;
+    return results;
+  } finally {
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  }
 }

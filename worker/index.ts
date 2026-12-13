@@ -2,10 +2,14 @@ import {
   DEFAULT_IMAGE_MODEL,
   DEFAULT_VISION_MODEL,
   decomposeCharacterPipeline,
-  formatGeminiError,
+  detectCharacterLandmarks,
+  extractNative4LayersWithNB3,
+  extractPartByRole,
   generateCharacterWithNB3,
+  getGeminiErrorMeta,
   inferAspectRatio,
   isolateCharacterBackground,
+  planDecomposeSteps,
   regenerateSinglePart,
   resolveModels,
   testGeminiConnection,
@@ -33,6 +37,21 @@ function jsonResp(data: unknown, status = 200): Response {
   });
 }
 
+function errorResp(err: unknown): Response {
+  const meta = getGeminiErrorMeta(err);
+  const httpStatus = meta.status >= 400 && meta.status <= 599 ? meta.status : 500;
+  return jsonResp(
+    {
+      ok: false,
+      error: meta.error,
+      code: meta.code,
+      retryable: meta.retryable,
+      fatal: meta.fatal,
+    },
+    httpStatus
+  );
+}
+
 function resolveCfg(req: Request, body: any, env: Env): GeminiConfig {
   const headerKey = req.headers.get('x-gemini-api-key') || '';
   return {
@@ -58,6 +77,7 @@ export default {
         ok: true,
         provider: 'google-gemini-v1beta',
         cloud: true,
+        orchestratedDecompose: true,
         hasServerKey: Boolean(env.GEMINI_API_KEY?.trim()),
         imageModel: env.IMAGE_MODEL?.trim() || DEFAULT_IMAGE_MODEL,
         visionModel: env.VISION_MODEL?.trim() || DEFAULT_VISION_MODEL,
@@ -94,40 +114,153 @@ export default {
     const cfg = resolveCfg(request, body, env);
 
     if (!cfg.apiKey) {
-      return jsonResp({ error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)' }, 400);
+      return jsonResp(
+        {
+          ok: false,
+          error: '请先配置 Google Gemini API Key (gemini-nano-banana-3)',
+          code: 'auth',
+          retryable: false,
+          fatal: true,
+        },
+        400
+      );
     }
 
     try {
       if (url.pathname === '/api/test-connection') {
-        return jsonResp(await testGeminiConnection(cfg));
+        return jsonResp(await testGeminiConnection(cfg, request.signal));
       }
 
       if (url.pathname === '/api/generate-character') {
-        const res = await generateCharacterWithNB3(cfg, {
-          prompt: body.prompt,
-          referenceImage: body.referenceImage,
-          aspectRatio: body.aspectRatio,
-          imageSize: body.imageSize,
-        });
+        if (!body.prompt || typeof body.prompt !== 'string') {
+          return jsonResp({ error: '请提供角色描述提示词', code: 'bad_request', retryable: false, fatal: true }, 400);
+        }
+        const res = await generateCharacterWithNB3(
+          cfg,
+          {
+            prompt: body.prompt,
+            referenceImage: body.referenceImage,
+            aspectRatio: body.aspectRatio,
+            imageSize: body.imageSize,
+          },
+          request.signal
+        );
         return jsonResp(res);
       }
 
+      // Single-step stateless decomposition routes (keeps Worker RAM < 15 MiB, CPU low, and avoids 50-subrequest limit!)
+      if (url.pathname === '/api/decompose/isolate') {
+        if (!body.imageUrl || typeof body.imageUrl !== 'string') {
+          return jsonResp({ error: '缺少源图像 imageUrl', code: 'bad_request', retryable: false, fatal: true }, 400);
+        }
+        const aspectRatio = body.aspectRatio || inferAspectRatio(body.width, body.height);
+        const imageUrl = await isolateCharacterBackground(
+          cfg,
+          body.imageUrl,
+          aspectRatio,
+          body.imageSize || '1K',
+          request.signal
+        );
+        return jsonResp({ imageUrl });
+      }
+
+      if (url.pathname === '/api/decompose/landmarks') {
+        if (!body.imageUrl || typeof body.imageUrl !== 'string') {
+          return jsonResp({ error: '缺少源图像 imageUrl', code: 'bad_request', retryable: false, fatal: true }, 400);
+        }
+        const mode: DecomposeMode = body.mode === 'fast-layered' ? 'fast-layered' : 'precision-face';
+        const detected = await detectCharacterLandmarks(cfg, body.imageUrl, request.signal);
+        const plan = planDecomposeSteps(mode, {
+          hasTwinTails: detected.hasTwinTails,
+          hasAhoge: detected.hasAhoge,
+          hasLongBackHair: detected.hasLongBackHair,
+        });
+        const models = resolveModels(cfg);
+        return jsonResp({
+          ...detected,
+          plan,
+          imageModel: models.imageModel,
+          visionModel: models.visionModel,
+        });
+      }
+
+      if (url.pathname === '/api/decompose/native-4layer') {
+        if (!body.imageUrl || !body.landmarks) {
+          return jsonResp(
+            { error: '缺少参数 (imageUrl / landmarks)', code: 'bad_request', retryable: false, fatal: true },
+            400
+          );
+        }
+        const parts = await extractNative4LayersWithNB3(cfg, body.imageUrl, body.landmarks, {
+          width: Number(body.width) || 864,
+          height: Number(body.height) || 1152,
+          aspectRatio: body.aspectRatio,
+          imageSize: body.imageSize || '1K',
+          hasTwinTails: body.hasTwinTails,
+          hasAhoge: body.hasAhoge,
+          hasLongBackHair: body.hasLongBackHair,
+          signal: request.signal,
+        });
+        return jsonResp({ parts });
+      }
+
+      if (url.pathname === '/api/decompose/part') {
+        if (!body.imageUrl || !body.role || !body.landmarks) {
+          return jsonResp(
+            { error: '缺少参数 (imageUrl / role / landmarks)', code: 'bad_request', retryable: false, fatal: true },
+            400
+          );
+        }
+        const part = await extractPartByRole(cfg, body.imageUrl, body.role, body.landmarks, {
+          width: Number(body.width) || 864,
+          height: Number(body.height) || 1152,
+          aspectRatio: body.aspectRatio,
+          imageSize: body.imageSize || '1K',
+          hasLongBackHair: body.hasLongBackHair,
+          customInstruction: body.customInstruction,
+          signal: request.signal,
+          transientRetries: 0,
+        });
+        return jsonResp({ part });
+      }
+
       if (url.pathname === '/api/regenerate-part') {
+        if (!body.sourceImageUrl || !body.role || !body.landmarks) {
+          return jsonResp(
+            { error: '缺少重绘参数 (sourceImageUrl / role / landmarks)', code: 'bad_request', retryable: false, fatal: true },
+            400
+          );
+        }
         const part = await regenerateSinglePart(cfg, body.sourceImageUrl, body.role, body.landmarks, {
           width: body.width,
           height: body.height,
           imageSize: body.imageSize,
           customInstruction: body.customInstruction,
+          signal: request.signal,
         });
         return jsonResp({ part });
       }
 
+      // Legacy SSE route kept for backwards compatibility (hardened: no 30-image RAM retention + cancel abort!)
       if (url.pathname === '/api/decompose') {
+        if (!body.imageUrl || typeof body.imageUrl !== 'string') {
+          return jsonResp({ error: '缺少源图像 imageUrl', code: 'bad_request', retryable: false, fatal: true }, 400);
+        }
         const encoder = new TextEncoder();
+        const streamAbort = new AbortController();
+        request.signal?.addEventListener('abort', () => streamAbort.abort(), { once: true });
+
         const stream = new ReadableStream({
           async start(controller) {
+            let closed = false;
             const send = (payload: Record<string, unknown>) => {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+              if (closed || streamAbort.signal.aborted) return;
+              try {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+              } catch {
+                closed = true;
+                streamAbort.abort();
+              }
             };
             try {
               let workingImage = body.imageUrl;
@@ -140,7 +273,13 @@ export default {
                   stage: 'isolate',
                   message: `正在调用 ${imageModel} 进行原生透明 Alpha 抠图...`,
                 });
-                workingImage = await isolateCharacterBackground(cfg, body.imageUrl, aspectRatio, body.imageSize || '1K');
+                workingImage = await isolateCharacterBackground(
+                  cfg,
+                  body.imageUrl,
+                  aspectRatio,
+                  body.imageSize || '1K',
+                  streamAbort.signal
+                );
               }
               const result = await decomposeCharacterPipeline(
                 cfg,
@@ -151,21 +290,42 @@ export default {
                   aspectRatio,
                   width: Number(body.width) || 864,
                   height: Number(body.height) || 1152,
+                  retainPartsInReturn: false,
+                  concurrency: 2,
+                  signal: streamAbort.signal,
                 },
                 (ev) => send(ev)
               );
               send({
                 stage: 'complete',
                 done: true,
-                parts: result.parts,
+                streamedOnly: true,
                 landmarks: result.landmarks,
                 cleanSourceUrl: result.cleanSourceUrl,
               });
             } catch (err) {
-              send({ stage: 'error', error: formatGeminiError(err), done: true });
+              const meta = getGeminiErrorMeta(err);
+              send({
+                stage: 'error',
+                error: meta.error,
+                code: meta.code,
+                retryable: meta.retryable,
+                fatal: meta.fatal,
+                done: true,
+              });
             } finally {
-              controller.close();
+              if (!closed) {
+                closed = true;
+                try {
+                  controller.close();
+                } catch {
+                  // already closed
+                }
+              }
             }
+          },
+          cancel() {
+            streamAbort.abort();
           },
         });
 
@@ -180,7 +340,7 @@ export default {
 
       return jsonResp({ error: 'Unknown API route' }, 404);
     } catch (err) {
-      return jsonResp({ error: formatGeminiError(err) }, 500);
+      return errorResp(err);
     }
   },
 };

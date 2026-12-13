@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowsLeftRight,
   ArrowSquareOut,
+  BoundingBox,
   Camera,
   Copy,
   Crosshair,
@@ -36,6 +38,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import type {
   AvatarLandmarks,
   AvatarModel,
+  BlinkRate,
   ExpressionId,
   HistoryRecordMeta,
   MocapSettings,
@@ -48,18 +51,26 @@ import type {
   TrackingMode,
   ViewerSettings,
 } from './types/rig';
-import { DEFAULT_RIG_PARAMS, EXPRESSION_PRESETS, MOTION_PRESETS } from './engine/presets';
+import {
+  DEFAULT_RIG_PARAMS,
+  EXPRESSION_PRESETS,
+  MOTION_PRESETS,
+} from './engine/presets';
 import {
   Live2DStage,
   type Live2DStageHandle,
   type PresenterPiPBackground,
 } from './components/Live2DStage';
 import { MocapPod } from './components/MocapPod';
-import { RightInspector } from './components/RightInspector';
+import { RightInspector, type ToggleableSettingKey } from './components/RightInspector';
 import { CreatorModal } from './components/CreatorModal';
 import { ApiSettingsModal } from './components/ApiSettingsModal';
 import { HistoryDrawer } from './components/HistoryDrawer';
-import { HairAdjustPopover, type PartTransformPatch } from './components/HairAdjustPopover';
+import {
+  HairAdjustPopover,
+  type HairKeyformMode,
+  type PartTransformPatch,
+} from './components/HairAdjustPopover';
 import { MediaPipeFaceTracker } from './mocap/faceTracker';
 import { AudioLipSyncAnalyzer } from './mocap/audioLipSync';
 import { checkApiHealth, regeneratePartApi } from './services/api';
@@ -79,8 +90,10 @@ interface NanoDesktopBridge {
   isDesktop: boolean;
   platform?: string;
   shortcutLabel?: string;
+  swapShortcutLabel?: string;
   moveWindowBy: (dx: number, dy: number) => void;
   resizeWindowBy: (factor: number) => void;
+  swapScreenSide?: () => void;
   setClickThrough: (locked: boolean) => void;
   closeWindow: () => void;
   onGlobalCursor: (cb: (pt: { nx: number; ny: number }) => void) => () => void;
@@ -89,6 +102,14 @@ interface NanoDesktopBridge {
 
 const HIDDEN_PRESETS_KEY = 'nano_live2d_hidden_presets_v1';
 const HAIR_ADJUST_KEY = 'nano_live2d_hair_adjust_v1';
+
+const PHYSICS_PARAM_KEYS = new Set<keyof RigParams>([
+  'physicsStrength',
+  'hairStiffness',
+  'airDamping',
+  'eyeJellyStrength',
+  'wind',
+]);
 
 type SavedHairAdjustMap = Record<string, Record<string, PartTransformPatch>>;
 
@@ -143,6 +164,7 @@ function applySavedHairAdjustments(m: AvatarModel): AvatarModel {
         offsetX: patch.offsetX ?? p.offsetX ?? 0,
         offsetY: patch.offsetY ?? p.offsetY ?? 0,
         scale: patch.scale ?? p.scale ?? 1,
+        keyformOffsets: patch.keyformOffsets ?? p.keyformOffsets,
       };
     }),
   };
@@ -203,6 +225,9 @@ export default function App() {
   const [noModelAvailable, setNoModelAvailable] = useState(false);
 
   const [params, setParams] = useState<RigParams>({ ...DEFAULT_RIG_PARAMS });
+  const [dynamicZIds, setDynamicZIds] = useState<string[]>([]);
+  const [audioFileName, setAudioFileName] = useState<string | null>(null);
+  const [audioFilePlaying, setAudioFilePlaying] = useState(false);
   const [activeExpression, setActiveExpression] = useState<ExpressionId>('normal');
   const [activeMotion, setActiveMotion] = useState<{ id: MotionId; startedAt: number } | null>(null);
   const [highlightedPartId, setHighlightedPartId] = useState<string | null>(null);
@@ -235,11 +260,18 @@ export default function App() {
   const [settings, setSettings] = useState<ViewerSettings>({
     trackingMode: 'cursor',
     autoBlink: true,
+    blinkRate: 'normal',
     autoBreath: true,
     physicsEnabled: true,
+    glueEnabled: true,
+    clippingMasksEnabled: true,
+    dynamicDrawOrder: true,
     bangsShadow: true,
     eyeThroughBangs: true,
     showMesh: false,
+    showDeformers: false,
+    explodedView: false,
+    soloPartId: null,
     editLandmarks: false,
     background: overlayBgParam === 'chroma' ? 'chroma' : overlayBgParam === 'transparent' ? 'transparent' : 'studio',
     darkUi: false,
@@ -281,6 +313,7 @@ export default function App() {
 
   const stageRef = useRef<Live2DStageHandle>(null);
   const liveFrameRef = useRef<((p: RigParams, phys: PhysicsOutputs) => void) | null>(null);
+  const audioBarsRef = useRef<((bars: number[], vowel: string, level: number) => void) | null>(null);
   const remoteParamsRef = useRef<RigParams | null>(null);
   const remoteWatchdogRef = useRef<number | null>(null);
   const overlayClientCountRef = useRef<number>(0);
@@ -296,7 +329,8 @@ export default function App() {
     settings.trackingMode === 'webcam' ||
     settings.trackingMode === 'demo' ||
     settings.trackingMode === 'manual' ||
-    mocapSettings.audioLipSync;
+    mocapSettings.audioLipSync ||
+    audioFilePlaying;
   continuousStreamActiveRef.current = isContinuousStreamActive;
   const globalCursorRef = useRef<{ nx: number; ny: number } | null>(null);
   const syncChannelRef = useRef<BroadcastChannel | null>(null);
@@ -452,10 +486,20 @@ export default function App() {
                 offsetX: pt?.offsetX ?? 0,
                 offsetY: pt?.offsetY ?? 0,
                 scale: pt?.scale ?? 1,
+                keyformOffsets: pt?.keyformOffsets,
               };
             }),
           };
         });
+      } else if (msg.type === 'engine_flags' && msg.flags && typeof msg.flags === 'object') {
+        setSettings((s) => ({
+          ...s,
+          ...(typeof msg.flags.glueEnabled === 'boolean' ? { glueEnabled: msg.flags.glueEnabled } : {}),
+          ...(typeof msg.flags.dynamicDrawOrder === 'boolean' ? { dynamicDrawOrder: msg.flags.dynamicDrawOrder } : {}),
+          ...(typeof msg.flags.clippingMasksEnabled === 'boolean'
+            ? { clippingMasksEnabled: msg.flags.clippingMasksEnabled }
+            : {}),
+        }));
       }
     };
 
@@ -536,8 +580,18 @@ export default function App() {
 
     const hairPatches: Record<string, PartTransformPatch> = {};
     for (const p of model.parts) {
-      if ((p.offsetX ?? 0) !== 0 || (p.offsetY ?? 0) !== 0 || (p.scale ?? 1) !== 1) {
-        hairPatches[p.id] = { offsetX: p.offsetX ?? 0, offsetY: p.offsetY ?? 0, scale: p.scale ?? 1 };
+      if (
+        (p.offsetX ?? 0) !== 0 ||
+        (p.offsetY ?? 0) !== 0 ||
+        (p.scale ?? 1) !== 1 ||
+        (p.keyformOffsets && Object.keys(p.keyformOffsets).length > 0)
+      ) {
+        hairPatches[p.id] = {
+          offsetX: p.offsetX ?? 0,
+          offsetY: p.offsetY ?? 0,
+          scale: p.scale ?? 1,
+          keyformOffsets: p.keyformOffsets,
+        };
       }
     }
     if (Object.keys(hairPatches).length > 0) {
@@ -634,7 +688,12 @@ export default function App() {
     }
 
     if (!videoRef.current) return;
-    setMocapPodOpen(true);
+    if (!isOverlayRoute) {
+      setMocapPodOpen(true);
+    } else {
+      remoteParamsRef.current = null;
+      setRemoteSyncActive(false);
+    }
     setTelemetry((t) => ({ ...t, loading: true, error: undefined }));
     try {
       await tracker.start(videoRef.current);
@@ -642,19 +701,25 @@ export default function App() {
       setTelemetry((t) => ({ ...t, active: true, loading: false, error: undefined }));
       showToast(tr('本地 MediaPipe 52-ARKit 面捕已开启', 'Local MediaPipe 52-ARKit tracking active'));
     } catch (err: any) {
+      const rawMsg = err?.message || '摄像头开启失败，请检查系统摄像头权限';
+      const friendlyMsg =
+        isOverlayRoute && /in use|busy|NotReadableError/i.test(rawMsg)
+          ? tr('摄像头已被主网页占用（桌宠已自动同步主站面捕，无需重复开启）', 'Camera in use by Studio (Desktop Pet auto-syncs from Studio)')
+          : rawMsg;
       setTelemetry((t) => ({
         ...t,
         active: false,
         loading: false,
-        error: err?.message || '摄像头开启失败，请检查浏览器权限',
+        error: friendlyMsg,
       }));
+      showToast(friendlyMsg);
     }
-  }, [showToast]);
+  }, [isOverlayRoute, showToast, tr]);
 
   const handleToggleAudio = useCallback(async () => {
     const audio = audioAnalyzerRef.current;
-    if (audio.isRunning()) {
-      audio.stop();
+    if (audio.isMicRunning()) {
+      audio.stopMic();
       setMocapSettings((m) => ({ ...m, audioLipSync: false }));
       showToast(tr('已关闭麦克风音捕', 'Microphone lip-sync stopped'));
       return;
@@ -662,11 +727,47 @@ export default function App() {
     try {
       await audio.start();
       setMocapSettings((m) => ({ ...m, audioLipSync: true }));
-      showToast(tr('麦克风实时音捕已开启', 'Real-time microphone lip-sync active'));
+      showToast(tr('麦克风 5 元音实时音捕已开启', 'Real-time 5-vowel microphone lip-sync active'));
     } catch (err: any) {
       showToast(err?.message || '无法开启麦克风');
     }
-  }, [showToast]);
+  }, [showToast, tr]);
+
+  useEffect(() => {
+    const audio = audioAnalyzerRef.current;
+    audio.setFileStateListener((playing, name) => {
+      setAudioFilePlaying(playing);
+      setAudioFileName(name);
+    });
+    return () => {
+      audio.setFileStateListener(null);
+    };
+  }, []);
+
+  const handleLoadAudioFile = useCallback(
+    async (file: File) => {
+      try {
+        await audioAnalyzerRef.current.loadAudioFile(file);
+        showToast(tr(`正在播放音频对口型：${file.name}`, `Audio lip-sync playing: ${file.name}`));
+      } catch (err: any) {
+        showToast(err?.message || tr('音频文件加载失败', 'Failed to load audio file'));
+      }
+    },
+    [showToast, tr]
+  );
+
+  const handleToggleAudioFilePlay = useCallback(async () => {
+    try {
+      await audioAnalyzerRef.current.toggleFilePlayback();
+    } catch (err: any) {
+      showToast(err?.message || tr('音频播放失败', 'Audio playback failed'));
+    }
+  }, [showToast, tr]);
+
+  const handleStopAudioFile = useCallback(() => {
+    audioAnalyzerRef.current.stopFile();
+    showToast(tr('已停止音频对口型', 'Stopped audio file lip-sync'));
+  }, [showToast, tr]);
 
   const handleModeChange = useCallback(
     (nextMode: TrackingMode) => {
@@ -683,6 +784,57 @@ export default function App() {
 
   const handleParamChange = useCallback(<K extends keyof RigParams>(key: K, value: RigParams[K]) => {
     setParams((prev) => ({ ...prev, [key]: value }));
+    if (!PHYSICS_PARAM_KEYS.has(key)) {
+      setSettings((s) => (s.trackingMode === 'cursor' || s.trackingMode === 'demo' ? { ...s, trackingMode: 'manual' } : s));
+    }
+  }, []);
+
+  const handleBatchParamsChange = useCallback((patch: Partial<RigParams>) => {
+    setParams((prev) => ({ ...prev, ...patch }));
+    const keys = Object.keys(patch) as Array<keyof RigParams>;
+    const touchesPose = keys.some((k) => !PHYSICS_PARAM_KEYS.has(k));
+    if (touchesPose) {
+      setSettings((s) => (s.trackingMode === 'cursor' || s.trackingMode === 'demo' ? { ...s, trackingMode: 'manual' } : s));
+    }
+  }, []);
+
+  const handleToggleEngineSetting = useCallback(
+    (key: ToggleableSettingKey) => {
+      setSettings((s) => {
+        const nextVal = !s[key];
+        const next = { ...s, [key]: nextVal };
+        if (key === 'glueEnabled' || key === 'dynamicDrawOrder' || key === 'clippingMasksEnabled') {
+          const flags = {
+            glueEnabled: next.glueEnabled,
+            dynamicDrawOrder: next.dynamicDrawOrder,
+            clippingMasksEnabled: next.clippingMasksEnabled,
+          };
+          syncChannelRef.current?.postMessage({ type: 'engine_flags', flags });
+          pushSyncToServer({ type: 'engine_flags', flags });
+        }
+        return next;
+      });
+    },
+    [pushSyncToServer]
+  );
+
+  const handleSelectKeyformPose = useCallback((slot: HairKeyformMode) => {
+    setSettings((s) => ({ ...s, trackingMode: 'manual' }));
+    const poseMap: Record<HairKeyformMode, { angleX: number; angleY: number }> = {
+      center: { angleX: 0, angleY: 0 },
+      left: { angleX: -30, angleY: 0 },
+      right: { angleX: 30, angleY: 0 },
+      up: { angleX: 0, angleY: 30 },
+      down: { angleX: 0, angleY: -30 },
+    };
+    const pose = poseMap[slot];
+    setParams((prev) => ({
+      ...prev,
+      angleX: pose.angleX,
+      angleY: pose.angleY,
+      bodyAngleX: Number((pose.angleX * 0.25).toFixed(1)),
+      bodyAngleY: Number((pose.angleY * 0.18).toFixed(1)),
+    }));
   }, []);
 
   const handleSelectExpression = useCallback(
@@ -727,7 +879,11 @@ export default function App() {
   const hiddenBuiltInCount = builtInPresets.length - visibleBuiltInPresets.length;
   const hairParts = model.parts.filter((p) => p.group === 'hair');
   const hasHairAdjustments = hairParts.some(
-    (p) => Math.abs(p.offsetX ?? 0) > 0.01 || Math.abs(p.offsetY ?? 0) > 0.01 || Math.abs((p.scale ?? 1) - 1) > 0.002
+    (p) =>
+      Math.abs(p.offsetX ?? 0) > 0.01 ||
+      Math.abs(p.offsetY ?? 0) > 0.01 ||
+      Math.abs((p.scale ?? 1) - 1) > 0.002 ||
+      Boolean(p.keyformOffsets && Object.keys(p.keyformOffsets).length > 0)
   );
 
   const handleSwitchBuiltIn = useCallback(
@@ -799,14 +955,27 @@ export default function App() {
                 offsetX: patch.offsetX ?? p.offsetX ?? 0,
                 offsetY: patch.offsetY ?? p.offsetY ?? 0,
                 scale: patch.scale ?? p.scale ?? 1,
+                keyformOffsets:
+                  'keyformOffsets' in patch ? patch.keyformOffsets : p.keyformOffsets,
               }
             : p
         );
         const allMap = loadHairAdjustMap();
         const modelMap: Record<string, PartTransformPatch> = {};
         for (const p of nextParts) {
-          if (p.group === 'hair' && ((p.offsetX ?? 0) !== 0 || (p.offsetY ?? 0) !== 0 || (p.scale ?? 1) !== 1)) {
-            modelMap[p.id] = { offsetX: p.offsetX ?? 0, offsetY: p.offsetY ?? 0, scale: p.scale ?? 1 };
+          if (
+            p.group === 'hair' &&
+            ((p.offsetX ?? 0) !== 0 ||
+              (p.offsetY ?? 0) !== 0 ||
+              (p.scale ?? 1) !== 1 ||
+              (p.keyformOffsets && Object.keys(p.keyformOffsets).length > 0))
+          ) {
+            modelMap[p.id] = {
+              offsetX: p.offsetX ?? 0,
+              offsetY: p.offsetY ?? 0,
+              scale: p.scale ?? 1,
+              keyformOffsets: p.keyformOffsets,
+            };
           }
         }
         allMap[curr.id] = modelMap;
@@ -821,7 +990,7 @@ export default function App() {
 
   const handleResetHairPart = useCallback(
     (partId: string) => {
-      handlePatchHairPart(partId, { offsetX: 0, offsetY: 0, scale: 1 });
+      handlePatchHairPart(partId, { offsetX: 0, offsetY: 0, scale: 1, keyformOffsets: undefined });
     },
     [handlePatchHairPart]
   );
@@ -829,7 +998,7 @@ export default function App() {
   const handleResetAllHair = useCallback(() => {
     setModel((curr) => {
       const nextParts = curr.parts.map((p) =>
-        p.group === 'hair' ? { ...p, offsetX: 0, offsetY: 0, scale: 1 } : p
+        p.group === 'hair' ? { ...p, offsetX: 0, offsetY: 0, scale: 1, keyformOffsets: undefined } : p
       );
       const allMap = loadHairAdjustMap();
       delete allMap[curr.id];
@@ -839,7 +1008,7 @@ export default function App() {
       return { ...curr, parts: nextParts };
     });
     showToast(tr('全部头发微调已归零', 'All hair adjustments reset'));
-  }, [pushSyncToServer, showToast]);
+  }, [pushSyncToServer, showToast, tr]);
 
   const handleModelReady = useCallback(
     async (next: AvatarModel) => {
@@ -1027,8 +1196,19 @@ export default function App() {
   // ZERO-UI PURE TRANSPARENT / CHROMA OVERLAY & CROSS-PLATFORM BORDERLESS DESKTOP AVATAR MODE
   if (isOverlayRoute) {
     const hotkeyLabel = window.nanoDesktop?.shortcutLabel || '⌘⇧L';
+    const swapHotkeyLabel = window.nanoDesktop?.swapShortcutLabel || '⌘⇧S';
     const quickCycleExpr = () => {
-      const order: ExpressionId[] = ['normal', 'happy', 'wink', 'tsun', 'surprised', 'shy_puff', 'sleepy', 'smirk'];
+      const order: ExpressionId[] = [
+        'normal',
+        'happy',
+        'troubled',
+        'wink',
+        'tsun',
+        'surprised',
+        'shy_puff',
+        'sleepy',
+        'smirk',
+      ];
       const next = order[(order.indexOf(activeExpression) + 1) % order.length];
       handleSelectExpression(next);
     };
@@ -1042,8 +1222,14 @@ export default function App() {
 
     return (
       <div className="group relative w-full min-h-[100dvh] h-[100dvh] overflow-hidden bg-transparent">
-        {/* Hidden video element enables standalone 52-ARKit webcam face tracking when main Studio isn't open */}
-        <video ref={videoRef} playsInline muted className="hidden" />
+        {/* Non-hidden micro-sized invisible video element so Chromium/Electron NEVER suspends webcam decoding */}
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          className="fixed bottom-0 right-0 w-16 h-12 opacity-[0.001] pointer-events-none"
+        />
 
         <Live2DStage
           ref={stageRef}
@@ -1071,12 +1257,12 @@ export default function App() {
 
         {/* Hover-only ultra-minimal micro-control pill (auto-compacts & scales smoothly when pet is shrunk!) */}
         {isDesktopRoute && !desktopClickThrough && (() => {
-          const compactBar = desktopViewportW < 365;
-          const hideExprText = desktopViewportW < 255;
+          const compactBar = desktopViewportW < 400;
+          const hideExprText = desktopViewportW < 285;
           const estBarW = compactBar
-            ? (hideExprText ? 176 : 216) + (remoteSyncActive ? 20 : 0)
-            : (remoteSyncActive ? 358 : 286);
-          const barScale = Math.max(0.72, Math.min(1, (desktopViewportW - 16) / estBarW));
+            ? (hideExprText ? 210 : 254) + (remoteSyncActive ? 22 : 0)
+            : (remoteSyncActive ? 412 : 344);
+          const barScale = Math.max(0.7, Math.min(1, (desktopViewportW - 16) / estBarW));
           return (
             <div className="fixed bottom-2.5 inset-x-0 z-40 flex justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none">
               <div
@@ -1114,14 +1300,19 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  disabled={telemetry.loading}
                   onClick={() => void handleToggleWebcam()}
                   title={tr('独立开启摄像头面捕（主站已开面捕时无需重复开启）', 'Toggle standalone webcam tracking (auto-synced from Studio if open)')}
-                  className={`inline-flex items-center gap-1 rounded-full ${compactBar ? 'p-1.5' : 'px-2 py-1'} text-[10.5px] font-semibold cursor-pointer whitespace-nowrap transition ${
+                  className={`inline-flex items-center gap-1 rounded-full ${compactBar ? 'p-1.5' : 'px-2 py-1'} text-[10.5px] font-semibold cursor-pointer whitespace-nowrap transition disabled:opacity-70 ${
                     telemetry.active ? 'bg-orange-600 text-white' : 'hover:bg-white/15'
                   }`}
                 >
-                  <VideoCamera className="w-3.5 h-3.5" weight={telemetry.active ? 'fill' : 'regular'} />
-                  {!compactBar && tr('面捕', 'Cam')}
+                  {telemetry.loading ? (
+                    <SpinnerGap className="w-3.5 h-3.5 animate-spin text-orange-400" />
+                  ) : (
+                    <VideoCamera className="w-3.5 h-3.5" weight={telemetry.active ? 'fill' : 'regular'} />
+                  )}
+                  {!compactBar && (telemetry.loading ? tr('加载中', 'Load') : tr('面捕', 'Cam'))}
                 </button>
                 <button
                   type="button"
@@ -1131,6 +1322,15 @@ export default function App() {
                 >
                   <Smiley className="w-3.5 h-3.5 text-orange-400" />
                   {!hideExprText && exprLabel(activeExpression)}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.nanoDesktop?.swapScreenSide?.()}
+                  title={tr(`一键换边（左 ⇄ 右，避开右下角确认按钮 · ${swapHotkeyLabel}）`, `Swap screen side Left ⇄ Right (${swapHotkeyLabel})`)}
+                  className={`inline-flex items-center gap-1 rounded-full ${compactBar ? 'p-1.5' : 'px-2 py-1'} text-[10.5px] font-medium hover:bg-white/15 cursor-pointer whitespace-nowrap`}
+                >
+                  <ArrowsLeftRight className="w-3.5 h-3.5 text-sky-400" />
+                  {!compactBar && tr('换边', 'Side')}
                 </button>
                 <button
                   type="button"
@@ -1210,6 +1410,8 @@ export default function App() {
           }
         }}
         onLiveFrameRef={liveFrameRef}
+        onAudioBarsRef={audioBarsRef}
+        onDynamicZChange={setDynamicZIds}
         onPiPStateChange={setPipActive}
         onTelemetrySample={setTelemetry}
         onLandmarksChange={(nextLm: AvatarLandmarks) => setModel((m) => ({ ...m, landmarks: nextLm }))}
@@ -1639,11 +1841,17 @@ export default function App() {
         darkUi={darkUi}
         mocapSettings={mocapSettings}
         telemetry={telemetry}
+        audioFileName={audioFileName}
+        audioFilePlaying={audioFilePlaying}
+        audioBarsRef={audioBarsRef}
         videoRef={videoRef}
         overlayCanvasRef={overlayCanvasRef}
         onClose={() => setMocapPodOpen(false)}
         onToggleWebcam={() => void handleToggleWebcam()}
         onToggleAudio={() => void handleToggleAudio()}
+        onLoadAudioFile={(file) => void handleLoadAudioFile(file)}
+        onToggleAudioFilePlay={() => void handleToggleAudioFilePlay()}
+        onStopAudioFile={handleStopAudioFile}
         onCalibrateNeutral={() => {
           faceTrackerRef.current.calibrateNeutral();
           showToast(tr('已校准当前正脸为零点', 'Neutral face pose calibrated'));
@@ -1651,7 +1859,7 @@ export default function App() {
         onUpdateMocapSettings={(patch) => setMocapSettings((m) => ({ ...m, ...patch }))}
       />
 
-      {/* RIGHT FLOATING 60FPS LIVE TELEMETRY & LAYERS RACK */}
+      {/* RIGHT FLOATING 60FPS LIVE TELEMETRY, COLOR GRADING, LAYERS & ENGINE RACK */}
       <AnimatePresence>
         {inspectorOpen && (
           <motion.div
@@ -1664,13 +1872,18 @@ export default function App() {
               darkUi={darkUi}
               model={model}
               params={params}
+              dynamicZIds={dynamicZIds}
               liveFrameRef={liveFrameRef}
               settings={settings}
               highlightedPartId={highlightedPartId}
               hasApiKey={hasApiKey}
               onParamChange={handleParamChange}
+              onBatchParamsChange={handleBatchParamsChange}
               onResetParams={handleResetParams}
-              onToggleSetting={(key) => setSettings((s) => ({ ...s, [key]: !s[key] }))}
+              onToggleSetting={handleToggleEngineSetting}
+              onBlinkRateChange={(rate: BlinkRate) => setSettings((s) => ({ ...s, blinkRate: rate }))}
+              onTriggerBlinkNow={() => stageRef.current?.triggerBlinkNow()}
+              onSoloPartChange={(partId) => setSettings((s) => ({ ...s, soloPartId: partId }))}
               onTogglePartVisible={(partId) =>
                 setModel((m) => ({
                   ...m,
@@ -1681,6 +1894,14 @@ export default function App() {
                 setModel((m) => ({
                   ...m,
                   parts: m.parts.map((p) => (p.id === partId ? { ...p, opacity } : p)),
+                }))
+              }
+              onChangePartClip={(partId, clipBy, invertMask) =>
+                setModel((m) => ({
+                  ...m,
+                  parts: m.parts.map((p) =>
+                    p.id === partId ? { ...p, clipBy, invertMask: clipBy ? Boolean(invertMask) : false } : p
+                  ),
                 }))
               }
               onMovePartZ={(partId, dir) =>
@@ -1698,7 +1919,7 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* HAIR FIT MICRO-ADJUSTER POPOVER (Real-time per-hair-layer X/Y/scale fine-tuning) */}
+      {/* HAIR FIT MICRO-ADJUSTER POPOVER (Multi-angle Keyform Calibration + Auto 4-Corner Synthesis) */}
       <HairAdjustPopover
         open={hairAdjustOpen}
         darkUi={darkUi}
@@ -1706,6 +1927,7 @@ export default function App() {
         onClose={() => setHairAdjustOpen(false)}
         onHighlightPart={setHighlightedPartId}
         onPatchPart={handlePatchHairPart}
+        onSelectKeyformPose={handleSelectKeyformPose}
         onResetPart={handleResetHairPart}
         onResetAllHair={handleResetAllHair}
       />
@@ -1807,15 +2029,21 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setMocapPodOpen((v) => !v)}
+              onClick={() => {
+                setMocapPodOpen((v) => {
+                  const next = !v;
+                  if (next) setHairAdjustOpen(false);
+                  return next;
+                });
+              }}
               title={tr('展开 / 收起本地面捕与音捕舱', 'Toggle Local Face & Audio Mocap Pod')}
               className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer shrink-0 whitespace-nowrap ${
-                mocapPodOpen || telemetry.active || mocapSettings.audioLipSync
+                mocapPodOpen || telemetry.active || mocapSettings.audioLipSync || audioFilePlaying
                   ? 'bg-orange-600/15 text-orange-600 dark:text-orange-400'
                   : subtleBtn
               }`}
             >
-              {mocapSettings.audioLipSync ? (
+              {mocapSettings.audioLipSync || audioFilePlaying ? (
                 <Microphone className="w-3.5 h-3.5" weight="fill" />
               ) : (
                 <VideoCamera className="w-3.5 h-3.5" />
@@ -1825,8 +2053,14 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setHairAdjustOpen((v) => !v)}
-              title={tr('单独微调双马尾、前刘海、鬓发与呆毛的 X/Y 贴合位置与缩放', 'Fine-tune hair layers X/Y offset & scale')}
+              onClick={() => {
+                setHairAdjustOpen((v) => {
+                  const next = !v;
+                  if (next) setMocapPodOpen(false);
+                  return next;
+                });
+              }}
+              title={tr('单独微调双马尾、前刘海、鬓发与呆毛的多角度关键形变位置与缩放', 'Fine-tune hair keyforms X/Y offset & scale')}
               className={`relative inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer shrink-0 whitespace-nowrap ${
                 hairAdjustOpen
                   ? 'bg-orange-600 text-white shadow-xs'
@@ -1853,12 +2087,22 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSettings((s) => ({ ...s, showMesh: !s.showMesh }))}
-              title={tr('显示 WebGL2 网格线框', 'Toggle WebGL2 Mesh Wireframe')}
+              title={tr('显示贴边艺术网格 (ArtMesh)', 'Toggle Alpha-Pruned ArtMesh Wireframe')}
               className={`p-1.5 rounded-lg transition cursor-pointer ${
                 settings.showMesh ? 'bg-orange-600 text-white' : subtleBtn
               }`}
             >
               <GridFour className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettings((s) => ({ ...s, showDeformers: !s.showDeformers }))}
+              title={tr('显示 4×4 曲面变形器与旋转变形器骨轴', 'Toggle 4×4 Warp & Rotation Deformer Overlay')}
+              className={`p-1.5 rounded-lg transition cursor-pointer ${
+                settings.showDeformers ? 'bg-sky-600 text-white' : subtleBtn
+              }`}
+            >
+              <BoundingBox className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"

@@ -1,4 +1,9 @@
-import type { ExpressionId, MotionId, RigParams, VowelId } from '../types/rig';
+import type {
+  ExpressionId,
+  MotionId,
+  RigParams,
+  VowelId,
+} from '../types/rig';
 
 export const DEFAULT_RIG_PARAMS: RigParams = {
   angleX: 0,
@@ -92,6 +97,35 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
       cheekBlush: 0.52,
       armL: 0.24,
       armR: 0.24,
+    },
+  },
+  {
+    id: 'troubled',
+    label: '委屈',
+    overrides: {
+      angleY: -6,
+      angleZ: -5,
+      eyeLOpen: 0.86,
+      eyeROpen: 0.86,
+      eyeLSmile: 0.08,
+      eyeRSmile: 0.08,
+      eyeBallY: 0.14,
+      eyeSparkle: 0.78,
+      browLY: 0.36,
+      browRY: 0.36,
+      browLAngle: 0.76,
+      browRAngle: 0.76,
+      browLForm: -0.45,
+      browRForm: -0.45,
+      mouthOpenY: 0.22,
+      mouthForm: -0.68,
+      mouthFunnel: 0.18,
+      mouthPucker: 0.24,
+      mouthX: 0,
+      cheekPuff: 0,
+      cheekBlush: 0.36,
+      armL: -0.16,
+      armR: -0.16,
     },
   },
   {
@@ -265,6 +299,40 @@ export const MOTION_PRESETS: Array<{ id: MotionId; label: string; durationMs: nu
   { id: 'talk', label: '说话', durationMs: 2400 },
   { id: 'breeze', label: '微风', durationMs: 2200 },
   { id: 'bounce', label: '跳跃', durationMs: 1100 },
+];
+
+export interface PhysicsStylePreset {
+  id: 'silky' | 'standard' | 'bouncy' | 'realistic';
+  label: string;
+  labelEn: string;
+  values: Pick<RigParams, 'physicsStrength' | 'hairStiffness' | 'airDamping' | 'eyeJellyStrength' | 'wind'>;
+}
+
+export const PHYSICS_STYLE_PRESETS: PhysicsStylePreset[] = [
+  {
+    id: 'silky',
+    label: '轻盈丝滑',
+    labelEn: 'Silky',
+    values: { physicsStrength: 1.25, hairStiffness: 0.74, airDamping: 0.56, eyeJellyStrength: 1.35, wind: 0.42 },
+  },
+  {
+    id: 'standard',
+    label: '均衡标准',
+    labelEn: 'Balanced',
+    values: { physicsStrength: 1.08, hairStiffness: 0.94, airDamping: 0.72, eyeJellyStrength: 1.28, wind: 0.28 },
+  },
+  {
+    id: 'bouncy',
+    label: '元气高弹',
+    labelEn: 'Bouncy',
+    values: { physicsStrength: 1.55, hairStiffness: 1.32, airDamping: 0.52, eyeJellyStrength: 1.72, wind: 0.36 },
+  },
+  {
+    id: 'realistic',
+    label: '沉稳写实',
+    labelEn: 'Grounded',
+    values: { physicsStrength: 0.72, hairStiffness: 1.15, airDamping: 1.08, eyeJellyStrength: 0.65, wind: 0.12 },
+  },
 ];
 
 export const CHARACTER_PROMPT_PRESETS = [

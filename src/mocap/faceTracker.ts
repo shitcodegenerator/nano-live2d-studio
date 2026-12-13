@@ -59,40 +59,31 @@ class OneEuroFilter {
 }
 
 /**
- * Extract 3D Euler angles (degrees) directly from MediaPipe's 4x4 column-major
- * `facialTransformationMatrixes` for distortion-free head yaw / pitch / roll.
+ * Extract distortion-free 3D Head Pose (degrees) directly from MediaPipe's column-major 4x4
+ * `facialTransformationMatrixes` (OpenGL right-handed camera space: +X = raw-image right, +Y = up, +Z = toward viewer).
+ *
+ * Column 0 = [m[0], m[1], m[2]]  (face +X right axis)
+ * Column 1 = [m[4], m[5], m[6]]  (face +Y up axis)
+ * Column 2 = [m[8], m[9], m[10]] (face +Z forward / nose axis)
+ *
+ * Returned sign conventions (in RAW unmirrored camera frame):
+ * - yaw   > 0 : nose points toward raw-image RIGHT (= user's physical LEFT = mirror-LEFT)
+ * - pitch > 0 : nose points UP toward ceiling
+ * - roll  > 0 : head tilts CW in raw image (= user tilts toward physical LEFT shoulder = mirror-LEFT / CCW)
  */
 function matrix4ToEulerDeg(m: Float32Array | number[]): { yaw: number; pitch: number; roll: number } {
-  const m00 = m[0];
-  const m10 = m[4];
-  const m11 = m[5];
-  const m12 = m[6];
-  const m20 = m[8];
-  const m21 = m[9];
-  const m22 = m[10];
-
-  const sy = Math.sqrt(m00 * m00 + m10 * m10);
-  const singular = sy < 1e-6;
-  let pitch: number;
-  let yaw: number;
-  let roll: number;
-
-  if (singular) {
-    pitch = Math.atan2(-m12, m11);
-    yaw = Math.atan2(-m20, sy);
-    roll = 0;
-  } else {
-    pitch = Math.atan2(m21, m22);
-    yaw = Math.atan2(-m20, sy);
-    roll = Math.atan2(m10, m00);
-  }
+  const r00 = m[0];
+  const r10 = m[1];
+  const r02 = m[8];
+  const r12 = m[9];
+  const r22 = m[10];
 
   const rad2deg = 180 / Math.PI;
-  return {
-    yaw: yaw * rad2deg,
-    pitch: pitch * rad2deg,
-    roll: roll * rad2deg,
-  };
+  const yaw = Math.atan2(r02, r22) * rad2deg;
+  const pitch = Math.atan2(r12, Math.hypot(r02, r22)) * rad2deg;
+  const roll = Math.atan2(-r10, r00) * rad2deg;
+
+  return { yaw, pitch, roll };
 }
 
 // Key facial contour indices for sleek Privacy Point-Cloud overlay
@@ -205,7 +196,14 @@ export class MediaPipeFaceTracker {
   }
 
   public step(settings: MocapSettings): { params: Partial<RigParams> | null; telemetry: MocapTelemetry } {
-    if (!this.running || !this.video || !this.landmarker || this.video.readyState < 2) {
+    if (
+      !this.running ||
+      !this.video ||
+      !this.landmarker ||
+      this.video.readyState < 2 ||
+      this.video.videoWidth === 0 ||
+      this.video.videoHeight === 0
+    ) {
       return {
         params: null,
         telemetry: {
@@ -257,7 +255,28 @@ export class MediaPipeFaceTracker {
       this.fpsTimestamp = now;
     }
 
-    const result = this.landmarker.detectForVideo(this.video, now);
+    let result;
+    try {
+      result = this.landmarker.detectForVideo(this.video, now);
+    } catch {
+      return {
+        params: Object.keys(this.smoothed).length > 0 ? this.smoothed : null,
+        telemetry: {
+          active: true,
+          loading: false,
+          fps: this.currentFps,
+          faceDetected: this.latestLandmarks.length > 0,
+          confidence: 0,
+          headYaw: this.smoothed.angleX ?? 0,
+          headPitch: this.smoothed.angleY ?? 0,
+          headRoll: this.smoothed.angleZ ?? 0,
+          jawOpen: this.smoothed.mouthOpenY ?? 0,
+          eyeBlinkL: 0,
+          eyeBlinkR: 0,
+          audioLevel: 0,
+        },
+      };
+    }
     if (!result.faceLandmarks || result.faceLandmarks.length === 0) {
       this.latestLandmarks = [];
       return {
@@ -305,13 +324,18 @@ export class MediaPipeFaceTracker {
     }
     this.lastRaw = { yaw: rawYaw, pitch: rawPitch, roll: rawRoll, jawOpen: rawJaw, noseY: rawNoseY };
 
+    // Mirror mode (default for front-facing laptop webcams, like looking in a mirror):
+    // - Turn head to your LEFT  -> rawYaw > 0 -> mirrorSign = -1 -> angleX < 0 (avatar turns LEFT on screen!)
+    // - Look UP                 -> rawPitch > 0 -> angleY > 0 (avatar looks UP on screen!)
+    // - Tilt head to your LEFT  -> rawRoll > 0 -> mirrorSign = -1 -> angleZ < 0 (avatar tilts LEFT/CCW on screen!)
+    // Unmirrored mode (mirror = false, third-person puppet view): left/right flips while up/down stays upright.
     const mirrorSign = settings.mirror ? -1 : 1;
     const headGain = settings.headGain;
     const exprGain = settings.expressionGain;
 
     // 1. Head & Body 3D orientation + subtle calibrated vertical Y translation
     const angleX = clamp((rawYaw - this.calibration.yaw) * 1.18 * headGain * mirrorSign, -30, 30);
-    const angleY = clamp(-(rawPitch - this.calibration.pitch) * 1.28 * headGain, -30, 30);
+    const angleY = clamp((rawPitch - this.calibration.pitch) * 1.28 * headGain, -30, 30);
     const angleZ = clamp((rawRoll - this.calibration.roll) * 1.08 * headGain * mirrorSign, -30, 30);
     const bodyPosY = clamp((this.calibration.noseY - rawNoseY) * 4.4 * headGain, -1, 1);
 
@@ -335,7 +359,9 @@ export class MediaPipeFaceTracker {
     const lookInL = bs.eyeLookInLeft ?? 0;
     const lookOutR = bs.eyeLookOutRight ?? 0;
     const lookInR = bs.eyeLookInRight ?? 0;
-    const eyeBallX = clamp((lookOutR - lookInR + (lookInL - lookOutL)) * 0.95 * exprGain * mirrorSign, -1, 1);
+    // Positive when eyes look toward subject's physical LEFT (= mirror-LEFT), so * mirrorSign (-1) -> eyeBallX < 0 (screen LEFT)!
+    const rawGazeToUserLeft = (lookOutL - lookInL + (lookInR - lookOutR)) * 0.5;
+    const eyeBallX = clamp(rawGazeToUserLeft * 1.65 * exprGain * mirrorSign, -1, 1);
 
     const lookUp = ((bs.eyeLookUpLeft ?? 0) + (bs.eyeLookUpRight ?? 0)) * 0.5;
     const lookDown = ((bs.eyeLookDownLeft ?? 0) + (bs.eyeLookDownRight ?? 0)) * 0.5;
@@ -361,7 +387,7 @@ export class MediaPipeFaceTracker {
     const frownAvg = ((bs.mouthFrownLeft ?? 0) + (bs.mouthFrownRight ?? 0)) * 0.5;
     const mouthPucker = clamp((bs.mouthPucker ?? 0) * 1.48 * exprGain, 0, 1);
     const mouthFunnel = clamp((bs.mouthFunnel ?? 0) * 1.55 * exprGain, 0, 1);
-    const mouthX = clamp(((bs.mouthRight ?? 0) - (bs.mouthLeft ?? 0)) * 1.5 * mirrorSign, -1, 1);
+    const mouthX = clamp(((bs.mouthLeft ?? 0) - (bs.mouthRight ?? 0)) * 1.5 * mirrorSign, -1, 1);
     const mouthForm = clamp(smileAvg * 1.45 - frownAvg * 1.15 - mouthPucker * 0.52, -1, 1);
     const cheekPuff = clamp((bs.cheekPuff ?? 0) * 1.55, 0, 1);
     const cheekBlush = clamp(0.18 + smileAvg * 0.65 + cheekPuff * 0.35 + (bs.cheekSquintLeft ?? 0) * 0.25, 0, 1);
